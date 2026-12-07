@@ -31,7 +31,7 @@ done
 /usr/bin/codesign --verify --strict "$app"
 /bin/cp Install.command Uninstall.command README.txt LICENSE "$package/"
 /bin/cp Info.plist Install.command Uninstall.command README.txt README.md LICENSE build.command "$package/Source/"
-/bin/cp -R Sources "$package/Source/"
+/bin/cp -R Sources Tests "$package/Source/"
 /bin/cp "$master" "$package/Source/Assets/AppIcon.png"
 /usr/bin/find "$package" -name .DS_Store -delete
 (

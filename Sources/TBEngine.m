@@ -56,10 +56,11 @@ static io_registry_entry_t findBacklight(void) {
     int _display;
     io_registry_entry_t _panel;
     double _panelMin, _panelMax;
-    NSInteger _currentNits, _dimmingStep;
-    BOOL _previewing, _switchedOff, _protectionActive;
+    NSInteger _currentNits, _dimmingStep, _panelPowerState;
+    BOOL _previewing, _switchedOff, _protectionActive, _directSleepSuspended;
     double _previousIdle, _nextHealthCheck;
-    unsigned int _lowReadings;
+    unsigned int _lowReadings, _wakeAttempts;
+    double _nextWakeAttempt;
     NSDictionary *_beforePreview;
 }
 
@@ -68,6 +69,7 @@ static io_registry_entry_t findBacklight(void) {
         _stateFile = [[NSURL fileURLWithPath:path isDirectory:YES] URLByAppendingPathComponent:@"BrightnessState.plist"];
         _state = @{};
         _previousIdle = -1;
+        _panelPowerState = -1;
         if ([NSFileManager.defaultManager fileExistsAtPath:_stateFile.path]) {
             NSError *error = nil;
             NSData *bytes = [NSData dataWithContentsOfURL:_stateFile options:0 error:&error];
@@ -86,10 +88,12 @@ static io_registry_entry_t findBacklight(void) {
 - (void)dealloc { if (_panel) IOObjectRelease(_panel); }
 - (NSInteger)minimumNits { return (NSInteger)ceil(_panelMin); }
 - (NSInteger)maximumNits { return (NSInteger)floor(_panelMax); }
+- (NSInteger)panelPowerState { return _panelPowerState; }
 - (NSInteger)currentNits { return _currentNits; }
 - (NSInteger)savedFloor { return [_state[@"floor"] integerValue]; }
 - (NSInteger)dimmingStep { return _dimmingStep; }
 - (BOOL)previewing { return _previewing; }
+- (BOOL)directSleepSuspended { return _directSleepSuspended; }
 
 - (BOOL)writeState:(NSDictionary *)state error:(NSError **)error {
     if (![NSFileManager.defaultManager createDirectoryAtURL:_stateFile.URLByDeletingLastPathComponent
@@ -167,9 +171,15 @@ static io_registry_entry_t findBacklight(void) {
         IOObjectRelease(_panel); _panel=IO_OBJECT_NULL;
         return fail(error,@"无法读取触控栏亮度。");
     }
+    NSDictionary *power=CFBridgingRelease(IORegistryEntryCreateCFProperty(_panel,CFSTR("IOPowerManagement"),NULL,0));
+    NSNumber *actualPower=[power isKindOfClass:NSDictionary.class] ? power[@"CurrentPowerState"] : nil;
+    _panelPowerState=[actualPower isKindOfClass:NSNumber.class] ? actualPower.integerValue : -1;
     _currentNits=reading.integerValue;
     _dimmingStep=[_dimming getDimmingStep];
-    return _dimmingStep==1 || _dimmingStep==2 || _dimmingStep==4 || fail(error,@"触控栏暂未就绪，请稍后重试。");
+    // After TouchBarServer restarts the logical step may be zero while
+    // backlight-dfr is already reporting a valid powered-on or off state.
+    return _dimmingStep==1 || _dimmingStep==2 || _dimmingStep==4 ||
+           (_dimmingStep==0 && _panelPowerState>=0) || fail(error,@"触控栏暂未就绪，请稍后重试。");
 }
 - (BOOL)rememberOriginal:(NSError **)error {
     if (_state[@"original"]) return YES;
@@ -223,14 +233,19 @@ static io_registry_entry_t findBacklight(void) {
         [self cancelPreview:nil];
         return NO;
     }
-    if (_dimmingStep!=1 && ![_dimming dimToStep:1 withPeriod:0.0f]) {
+    if ([self needsWake] && ![self requestWakeAt:[self uptime] error:error]) {
         [self cancelPreview:nil];
         return fail(error,@"系统未能唤亮触控栏。");
     }
     return YES;
 }
 - (BOOL)saveFloor:(NSInteger)nits error:(NSError **)error {
-    if (![self refresh:error] || ![self rangeCheck:nits error:error] || ![self beginEdit:error]) return NO;
+    if (![self refresh:error] || ![self rangeCheck:nits error:error]) return NO;
+    if ([self needsWake]) {
+        if (![self requestWakeAt:[self uptime] error:error]) return NO;
+        return fail(error,@"请等触控栏唤亮，确认亮度后再保存。");
+    }
+    if (![self beginEdit:error]) return NO;
     double reference=[_state[@"original"][@"level"] doubleValue];
     double preEdit=[_beforePreview[@"level"] doubleValue];
     // An independent bright setpoint survives calibration. If the current level
@@ -243,6 +258,10 @@ static io_registry_entry_t findBacklight(void) {
         return NO;
     }
     NSDictionary *applied=[self snapshot:error];
+    if (![self refresh:error] || [self needsWake]) {
+        [self cancelPreview:nil];
+        return fail(error,@"触控栏尚未亮起，未保存本次下限。");
+    }
     double required=MAX([self levelForNits:nits],[_state[@"original"][@"minimum"] doubleValue]);
     if (!applied || [applied[@"automatic"] boolValue] || [applied[@"minimum"] doubleValue]+1e-4<required ||
         [applied[@"level"] doubleValue]+1e-4<required) {
@@ -267,11 +286,44 @@ static io_registry_entry_t findBacklight(void) {
     if (ok) _beforePreview=nil;
     return ok;
 }
+- (BOOL)needsWake {
+    if (_dimmingStep==2 || _dimmingStep==4) return YES;
+    return _panelPowerState==0;
+}
+- (double)idleSeconds {
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,kCGAnyInputEventType);
+}
+- (double)uptime { return NSProcessInfo.processInfo.systemUptime; }
+
+- (BOOL)canWakePanel {
+    if (CGDisplayIsAsleep(CGMainDisplayID())) return NO;
+    io_service_t root=IOServiceGetMatchingService(kIOMasterPortDefault,IOServiceMatching("IOPMrootDomain"));
+    if (!root) return NO;
+    NSNumber *closed=CFBridgingRelease(IORegistryEntryCreateCFProperty(root,CFSTR("AppleClamshellState"),NULL,0));
+    IOObjectRelease(root);
+    return [closed isKindOfClass:NSNumber.class] && !closed.boolValue;
+}
+- (BOOL)wakePanel:(NSError **)error {
+    return [_dimming dimToStep:1 withPeriod:0.0f] || fail(error,@"系统暂未接受触控栏唤醒请求。");
+}
+
+// A dimming step acknowledgement can precede or disagree with physical power.
+// Retry a missed wake on fresh input, without repeatedly raising brightness.
+- (BOOL)requestWakeAt:(double)now error:(NSError **)error {
+    if (now<_nextWakeAttempt || ![self canWakePanel]) return YES;
+    if (_wakeAttempts>=3) {
+        if (_switchedOff && _panelPowerState==0) _directSleepSuspended=YES;
+        return fail(error,@"触控栏仍未唤醒。请让 Mac 显示器睡眠，再按键唤醒。");
+    }
+    _nextWakeAttempt=now+(0.5*(1U<<_wakeAttempts));
+    _wakeAttempts++;
+    _nextHealthCheck=0;
+    return [self wakePanel:error];
+}
 - (void)wakeOnRemovalIfNeeded:(BOOL)wasManaging {
-    double idle=CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,kCGAnyInputEventType);
-    if ((_switchedOff || wasManaging) && idle<5 && !CGDisplayIsAsleep(CGMainDisplayID())) {
-        long long step=[_dimming getDimmingStep];
-        if (step==2 || step==4) [_dimming dimToStep:1 withPeriod:0.0f];
+    if ((_switchedOff || wasManaging) && [self idleSeconds]<5 && [self refresh:nil] &&
+        [self needsWake]) {
+        [self requestWakeAt:[self uptime] error:nil];
     }
     _switchedOff=NO;
 }
@@ -279,7 +331,7 @@ static io_registry_entry_t findBacklight(void) {
     _previewing=NO; _protectionActive=NO;
     if (_loadError) { if (error) *error=_loadError; return NO; }
     NSDictionary *original=_state[@"original"];
-    if (!original) { [self wakeOnRemovalIfNeeded:NO]; return YES; }
+    if (!original) { [self wakeOnRemovalIfNeeded:self.savedFloor>0]; return YES; }
     if (![self connect:error]) return NO;
     // Restore the pre-existing bound before writing the original brightness.
     if (![self manualLevel:[original[@"level"] doubleValue] minimum:[original[@"minimum"] doubleValue] error:error]) return NO;
@@ -297,13 +349,35 @@ static io_registry_entry_t findBacklight(void) {
 }
 
 - (BOOL)tick:(NSError **)error {
-    double now=NSProcessInfo.processInfo.systemUptime;
+    double now=[self uptime];
     BOOL health=now>=_nextHealthCheck;
     if (health || !_display) {
         if (![self refresh:error]) { _protectionActive=NO; return NO; }
         _nextHealthCheck=now+1.0;
     } else {
         _dimmingStep=[_dimming getDimmingStep];
+    }
+    double idle=[self idleSeconds];
+    BOOL newInput=_previousIdle>=0 && idle<_previousIdle;
+    BOOL freshInput=idle<1.5 || (_previousIdle<0 && idle<5) || newInput;
+    if (newInput && _previousIdle>=3 && _wakeAttempts>=3 && now>=_nextWakeAttempt+15) {
+        // A separate interaction can start another bounded attempt after a hardware stall.
+        _wakeAttempts=0;
+    }
+    _previousIdle=idle;
+    if (idle>=50 || (_dimmingStep==2 && !freshInput && (!_wakeAttempts || idle>=8))) {
+        _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
+        BOOL activeOrDimming=(_panelPowerState!=0 || _dimmingStep==2);
+        if (!_directSleepSuspended && activeOrDimming && _dimmingStep!=4 && [self canWakePanel]) {
+            if (![_dimming dimToStep:4 withPeriod:0.0f]) return fail(error,@"触控栏直接息屏失败。");
+            _switchedOff=YES;
+        }
+    } else if (![self needsWake]) {
+        if (_panelPowerState>0) {
+            _wakeAttempts=0; _nextWakeAttempt=0; _switchedOff=NO;
+        }
+    } else if (freshInput || (_wakeAttempts && idle<8)) {
+        if (![self requestWakeAt:now error:error]) return NO;
     }
     if (!_previewing && _beforePreview && ![self cancelPreview:error]) return NO;
     if (!_previewing && self.savedFloor && (!_protectionActive || health)) {
@@ -316,15 +390,14 @@ static io_registry_entry_t findBacklight(void) {
             // Crash recovery may find a calibration preview active. Use its pre-session baseline.
             double ref=_protectionActive?[current[@"level"] doubleValue]:[_state[@"original"][@"level"] doubleValue];
             if (![self applyFloor:self.savedFloor reference:ref error:error]) return NO;
-        } else if (_dimmingStep==1 && _currentNits<self.savedFloor) {
-            // Driver readings are quantized; wait for a settled sample before
-            // compensating. Ignore the driver's minimum marker while asleep.
+        } else if (idle<50 && ![self needsWake] && _panelPowerState>0 &&
+                   _currentNits<self.savedFloor && self.savedFloor-_currentNits<=2) {
+            // Only correct panel quantization near the floor. A power-off marker
+            // or a stale reading must never ratchet the setpoint to maximum.
             if (++_lowReadings>=2) {
                 double level=[current[@"level"] doubleValue];
-                double correction=(self.savedFloor-_currentNits+1.0)/(_panelMax-_panelMin);
-                double target=MIN(1.0,level+correction);
-                if (target<=level+1e-6) return fail(error,@"驱动报告的亮度仍低于设定下限。");
-                if (![self manualLevel:target minimum:minimum error:error]) return NO;
+                double target=MIN(1.0,minimum+3.0/(_panelMax-_panelMin));
+                if (target>level+1e-6 && ![self manualLevel:target minimum:minimum error:error]) return NO;
                 _lowReadings=0;
             }
         } else {
@@ -333,18 +406,6 @@ static io_registry_entry_t findBacklight(void) {
     } else if (health && !_previewing && !self.savedFloor && _state[@"original"]) {
         // Interrupted first calibration: no value was confirmed.
         if (![self restore:error]) return NO;
-    }
-    double idle=CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,kCGAnyInputEventType);
-    BOOL interacted=_previousIdle>=0 && idle<_previousIdle;
-    _previousIdle=idle;
-    if (_switchedOff && (interacted || idle<1.5)) {
-        if (_dimmingStep==2 || _dimmingStep==4) {
-            if (![_dimming dimToStep:1 withPeriod:0.0f]) return fail(error,@"触控栏唤亮失败。");
-        }
-        _switchedOff=NO;
-    } else if ((idle>=50 && _dimmingStep==1) || (_dimmingStep==2 && idle>=1.5)) {
-        if (![_dimming dimToStep:4 withPeriod:0.0f]) return fail(error,@"触控栏直接息屏失败。");
-        _switchedOff=YES;
     }
     return YES;
 }

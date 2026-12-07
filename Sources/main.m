@@ -5,6 +5,7 @@
 #import <sys/file.h>
 #import <unistd.h>
 #import "TBEngine.h"
+#import "TBDisplayRecovery.h"
 #import "TBPanel.h"
 
 static NSString *const ShowPanel = @"local.touchbar-direct-sleep.show";
@@ -62,6 +63,7 @@ static int stopOwner(void) {
 @property(nonatomic, copy) NSString *lastError;
 @property(nonatomic) BOOL agent;
 @property(nonatomic) BOOL displaySleeping;
+@property(nonatomic) NSTimeInterval nextRecoveryAllowed;
 @end
 
 @implementation AppDelegate
@@ -77,6 +79,8 @@ static int stopOwner(void) {
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *calibrate = [menu addItemWithTitle:@"校准亮度…" action:@selector(openPanel:) keyEquivalent:@""];
     calibrate.target = self;
+    NSMenuItem *recover = [menu addItemWithTitle:@"恢复黑屏的触控栏…" action:@selector(recoverPanel:) keyEquivalent:@""];
+    recover.target = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"退出亮度助手" action:@selector(terminate:) keyEquivalent:@"q"];
     self.item.menu = menu;
@@ -121,27 +125,57 @@ static int stopOwner(void) {
 
 - (void)report:(NSError *)error {
     NSString *message = error.localizedDescription ?: @"Touch Bar 暂时无法响应。";
-    if (![message isEqualToString:self.lastError]) NSLog(@"%@", message);
+    if ([message isEqualToString:self.lastError]) return;
+    NSLog(@"%@", message);
     self.lastError = message;
     if (self.panel.visible) [self.panel showError:message];
+}
+- (NSNumber *)currentReading {
+    if (self.engine.panelPowerState == 0 ||
+        (self.engine.panelPowerState < 0 && self.engine.dimmingStep == 4)) return nil;
+    return @(self.engine.currentNits);
 }
 - (void)tick {
     if (self.displaySleeping) return;
     NSError *error = nil;
-    if (![self.engine tick:&error]) { [self report:error]; return; }
+    BOOL ok = [self.engine tick:&error];
+    if (self.panel.visible) [self.panel updateCurrent:[self currentReading]];
+    if (!ok) { [self report:error]; return; }
+    if (self.lastError && self.panel.visible) [self.panel showError:@""];
     self.lastError = nil;
-    if (self.panel.visible) {
-        NSNumber *current = self.engine.dimmingStep == 4 ? nil : @(self.engine.currentNits);
-        [self.panel updateCurrent:current];
-    }
 }
 - (void)sleep:(NSNotification *)note { self.displaySleeping = YES; }
 - (void)wake:(NSNotification *)note { self.displaySleeping = NO; [self tick]; }
 - (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (self.lastError) self.status.title = @"Touch Bar 暂时不可用";
+    if (self.engine.directSleepSuspended) self.status.title = @"直接息屏已暂停 · 亮度下限已保留";
+    else if (self.lastError) self.status.title = @"Touch Bar 暂时不可用";
     else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
     else self.status.title = @"直接息屏已启用 · 尚未校准亮度";
+}
+- (void)recoverPanel:(id)sender {
+    if (NSProcessInfo.processInfo.systemUptime < self.nextRecoveryAllowed) return;
+    NSAlert *alert = [NSAlert new];
+    NSError *error = nil;
+    if (![self.engine refresh:&error]) { [self report:error]; return; }
+    if (self.engine.panelPowerState > 0) {
+        alert.messageText = @"触控栏已通电";
+        alert.informativeText = [NSString stringWithFormat:@"当前驱动读数为 %ld 尼特。可在“校准亮度”中调整。", (long)self.engine.currentNits];
+        [alert runModal];
+        return;
+    }
+    alert.messageText = @"短暂关闭并重新唤醒显示器？";
+    alert.informativeText = @"这会让内建和外接屏幕一起熄灭约 5 秒，然后请求唤醒。macOS 可能要求解锁。";
+    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:@"恢复显示"];
+    if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    if ([TBDisplayRecovery startWithError:&error]) {
+        self.nextRecoveryAllowed = NSProcessInfo.processInfo.systemUptime + 12.0;
+    } else {
+        [self report:error];
+        NSAlert *failure = [NSAlert alertWithError:error];
+        [failure runModal];
+    }
 }
 - (void)openPanel:(id)sender {
     NSError *error = nil;
@@ -155,10 +189,12 @@ static int stopOwner(void) {
         return;
     }
     NSInteger saved = self.engine.savedFloor;
-    BOOL awake = self.engine.dimmingStep == 1;
+    NSNumber *reading = [self currentReading];
+    BOOL awake = reading != nil;
     NSInteger proposed = saved > 0 ? saved : (awake ? self.engine.currentNits : self.engine.maximumNits / 2);
     [self.panel showWithMinimum:self.engine.minimumNits maximum:self.engine.maximumNits candidate:proposed
-                     savedFloor:saved ? @(saved) : nil current:awake ? @(self.engine.currentNits) : nil];
+                     savedFloor:saved ? @(saved) : nil current:reading];
+    if (self.lastError) [self.panel showError:self.lastError];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
     [self openPanel:nil]; return NO;
@@ -174,11 +210,12 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *mode = argc > 1 ? @(argv[1]) : @"";
         NSError *error = nil;
+        if ([mode isEqualToString:@"--delayed-display-wake"]) return [TBDisplayRecovery performDelayedWake];
         if ([mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
             TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
             if (![engine refresh:&error]) { printError(error); return 1; }
             NSDictionary *values = @{@"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
-                                     @"current":@(engine.currentNits), @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)};
+                                     @"current":@(engine.currentNits), @"panelPower":@(engine.panelPowerState), @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)};
             NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
             if (data) fwrite(data.bytes, 1, data.length, stdout);
             puts("");

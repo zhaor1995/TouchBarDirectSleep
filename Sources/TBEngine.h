@@ -6,10 +6,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithStateDirectory:(NSString *)path;
 @property(nonatomic, readonly) NSInteger minimumNits;
 @property(nonatomic, readonly) NSInteger maximumNits;
+@property(nonatomic, readonly) NSInteger panelPowerState;  // -1 unknown, 0 off, positive when powered.
 @property(nonatomic, readonly) NSInteger currentNits;  // Driver reading, not the slider setpoint.
 @property(nonatomic, readonly) NSInteger savedFloor;   // Zero until the first confirmation.
 @property(nonatomic, readonly) NSInteger dimmingStep;
 @property(nonatomic, readonly) BOOL previewing;
+@property(nonatomic, readonly) BOOL directSleepSuspended; // A forced cutoff failed to wake in this run.
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
 - (BOOL)previewNits:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)saveFloor:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
