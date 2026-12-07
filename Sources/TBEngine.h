@@ -1,0 +1,20 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+// Use from the application's main thread. refresh: only inspects the device.
+@interface TBEngine : NSObject
+- (instancetype)initWithStateDirectory:(NSString *)path;
+@property(nonatomic, readonly) NSInteger minimumNits;
+@property(nonatomic, readonly) NSInteger maximumNits;
+@property(nonatomic, readonly) NSInteger currentNits;  // Driver reading, not the slider setpoint.
+@property(nonatomic, readonly) NSInteger savedFloor;   // Zero until the first confirmation.
+@property(nonatomic, readonly) NSInteger dimmingStep;
+@property(nonatomic, readonly) BOOL previewing;
+- (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
+- (BOOL)previewNits:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)saveFloor:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)cancelPreview:(NSError *_Nullable *_Nullable)error;
+- (BOOL)tick:(NSError *_Nullable *_Nullable)error;
+- (BOOL)restore:(NSError *_Nullable *_Nullable)error;
+@end
+NS_ASSUME_NONNULL_END

@@ -1,0 +1,46 @@
+<img src="./Assets/AppIcon.png" width="96" height="96" alt="Touch Bar 亮度助手图标">
+
+# Touch Bar 亮度助手
+
+如果你的 MacBook Pro 在触控栏变暗时闪白，可以用这个菜单栏工具找出面板能稳定显示的最低亮度。保存下限后，助手会控制亮屏亮度，并在闲置约 50 秒时让 Touch Bar 直接熄灭，跳过息屏前的渐暗过程。
+
+## 安装
+
+1. 在 [GitHub Releases](https://github.com/zhaor1995/TouchBarDirectSleep/releases/latest) 的 **Assets** 中下载 `TouchBarDirectSleep-版本号.zip`。
+2. 完整解压 ZIP，双击 `Install.command`。应用会安装到当前账户的“应用程序”文件夹，随登录启动。1.0 用户也可以用此安装包升级。
+
+发布包采用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请确认文件来源后参照 [Apple 的开启说明](https://support.apple.com/zh-cn/102445)。
+
+## 校准亮度
+
+1. 点菜单栏中的助手图标，选择“校准亮度…”。
+2. 从稳定的亮度开始，慢慢往左拖动滑块。每档观察实体 Touch Bar 几秒。如果看到白闪，用 **＋** 每次调高 1 尼特，找出能重复保持稳定的值。
+3. 点“保存下限”。助手会接管触控栏的亮度，保留已高于下限的亮度，限制之后的调低请求。再次打开面板校准时可以临时低于下限，点“取消”即可恢复。
+4. 保持电脑开盖，静置约 80 秒，观察触控栏息屏前是否还闪。轻碰触控板确认能正常唤亮。
+
+退出助手会恢复原来的自动或手动亮度模式。若要移除应用、登录启动项和校准设置，双击安装包中的 `Uninstall.command`。
+
+## 兼容性
+
+| 机型 | 验证情况 |
+| --- | --- |
+| 13 英寸 MacBook Pro，M1，2020 年 | 已在 macOS 15.5 上实测亮度校准和直接息屏 |
+| 13 英寸 MacBook Pro，M2，2022 年 | 支持试用，尚待实机验证 |
+
+每块面板的稳定亮度都可能不同。这个方法用于低亮度触发的闪烁，其他原因造成的闪烁仍可能出现。程序使用 macOS 的非公开 Touch Bar 接口，系统升级可能影响兼容性。
+
+## 从源码构建
+
+在装有 Xcode 命令行工具的 Mac 上运行以下命令。
+
+```sh
+git clone https://github.com/zhaor1995/TouchBarDirectSleep.git
+cd TouchBarDirectSleep
+./build.command
+```
+
+脚本会编译应用、生成图标并打包，将 `TouchBarDirectSleep-版本号.zip` 写到仓库的上一级目录。
+
+## 许可证
+
+[MIT License](./LICENSE)

@@ -1,0 +1,223 @@
+#import <Cocoa/Cocoa.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <signal.h>
+#import <sys/file.h>
+#import <unistd.h>
+#import "TBEngine.h"
+#import "TBPanel.h"
+
+static NSString *const ShowPanel = @"local.touchbar-direct-sleep.show";
+static NSString *const StopApp = @"local.touchbar-direct-sleep.stop";
+
+static NSString *stateDirectory(void) {
+    NSString *library = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    return [library stringByAppendingPathComponent:@"TouchBarDirectSleep"];
+}
+
+static NSString *notificationObject(void) {
+    return [NSString stringWithFormat:@"uid-%u", getuid()];
+}
+
+// A stable inode serializes the GUI, login item and recovery command across installations.
+static int openLock(BOOL create) {
+    NSString *dir = stateDirectory();
+    if (create && ![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                                           attributes:@{NSFilePosixPermissions:@0700} error:nil]) return -1;
+    return open([dir stringByAppendingPathComponent:@"app-instance.lock"].fileSystemRepresentation,
+                O_RDWR | O_NOFOLLOW | O_CLOEXEC | (create ? O_CREAT : 0), 0600);
+}
+
+static void notifyOwner(NSString *name) {
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:name object:notificationObject()
+                                                               userInfo:nil deliverImmediately:YES];
+}
+
+static void printError(NSError *error) {
+    fprintf(stderr, "%s\n", (error.localizedDescription ?: @"Touch Bar 操作未成功。").UTF8String);
+}
+
+// Return as soon as the existing app has released its hardware ownership.
+static int stopOwner(void) {
+    int fd = openLock(NO);
+    if (fd < 0) return errno == ENOENT ? 0 : 1;
+    for (int i = 0; i < 60; i++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) { close(fd); return 0; }
+        if (errno != EWOULDBLOCK) break;
+        if (i % 10 == 0) notifyOwner(StopApp);
+        usleep(100000);
+    }
+    close(fd);
+    fprintf(stderr, "现有亮度助手没有退出，请先从菜单栏退出。\n");
+    return 1;
+}
+
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property(nonatomic, strong) TBEngine *engine;
+@property(nonatomic, strong) TBPanel *panel;
+@property(nonatomic, strong) NSStatusItem *item;
+@property(nonatomic, strong) NSMenuItem *status;
+@property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) dispatch_source_t terminateSignal;
+@property(nonatomic, copy) NSString *lastError;
+@property(nonatomic) BOOL agent;
+@property(nonatomic) BOOL displaySleeping;
+@end
+
+@implementation AppDelegate
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    NSStatusBarButton *button = self.item.button;
+    button.image = [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Touch Bar 亮度助手"];
+    if (!button.image) button.title = @"☼";
+    button.toolTip = @"Touch Bar 亮度助手";
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Touch Bar 亮度助手"];
+    menu.delegate = self;
+    self.status = [menu addItemWithTitle:@"Touch Bar 亮度助手" action:nil keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *calibrate = [menu addItemWithTitle:@"校准亮度…" action:@selector(openPanel:) keyEquivalent:@""];
+    calibrate.target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"退出亮度助手" action:@selector(terminate:) keyEquivalent:@"q"];
+    self.item.menu = menu;
+
+    NSDistributedNotificationCenter *center = NSDistributedNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(openPanel:) name:ShowPanel object:notificationObject()
+     suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [center addObserver:self selector:@selector(stop:) name:StopApp object:notificationObject()
+     suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    [workspace addObserver:self selector:@selector(sleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(wake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [workspace addObserver:self selector:@selector(sleep:) name:NSWorkspaceWillSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(wake:) name:NSWorkspaceDidWakeNotification object:nil];
+
+    __weak AppDelegate *weakSelf = self;
+    self.panel = [[TBPanel alloc] initWithOnPreview:^BOOL(NSInteger nits) {
+        NSError *error = nil;
+        BOOL ok = [weakSelf.engine previewNits:nits error:&error];
+        if (!ok) [weakSelf report:error];
+        return ok;
+    } onSave:^BOOL(NSInteger nits) {
+        NSError *error = nil;
+        BOOL ok = [weakSelf.engine saveFloor:nits error:&error];
+        if (!ok) [weakSelf report:error];
+        return ok;
+    } onCancel:^{
+        NSError *error = nil;
+        if (![weakSelf.engine cancelPreview:&error]) [weakSelf report:error];
+    }];
+    signal(SIGTERM, SIG_IGN);
+    self.terminateSignal = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(self.terminateSignal, ^{ [NSApp terminate:nil]; });
+    dispatch_resume(self.terminateSignal);
+
+    self.timer = [NSTimer timerWithTimeInterval:0.20 repeats:YES block:^(NSTimer *timer) { (void)timer; [weakSelf tick]; }];
+    self.timer.tolerance = 0.015;
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+    [self tick];
+    if (!self.agent) [self openPanel:nil];
+}
+
+- (void)report:(NSError *)error {
+    NSString *message = error.localizedDescription ?: @"Touch Bar 暂时无法响应。";
+    if (![message isEqualToString:self.lastError]) NSLog(@"%@", message);
+    self.lastError = message;
+    if (self.panel.visible) [self.panel showError:message];
+}
+- (void)tick {
+    if (self.displaySleeping) return;
+    NSError *error = nil;
+    if (![self.engine tick:&error]) { [self report:error]; return; }
+    self.lastError = nil;
+    if (self.panel.visible) {
+        NSNumber *current = self.engine.dimmingStep == 4 ? nil : @(self.engine.currentNits);
+        [self.panel updateCurrent:current];
+    }
+}
+- (void)sleep:(NSNotification *)note { self.displaySleeping = YES; }
+- (void)wake:(NSNotification *)note { self.displaySleeping = NO; [self tick]; }
+- (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (self.lastError) self.status.title = @"Touch Bar 暂时不可用";
+    else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
+    else self.status.title = @"直接息屏已启用 · 尚未校准亮度";
+}
+- (void)openPanel:(id)sender {
+    NSError *error = nil;
+    if (![self.engine refresh:&error]) {
+        [self report:error];
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"暂时无法读取 Touch Bar";
+        alert.informativeText = error.localizedDescription ?: @"请在配备 Touch Bar 的 Mac 上打开。";
+        [alert runModal];
+        return;
+    }
+    NSInteger saved = self.engine.savedFloor;
+    BOOL awake = self.engine.dimmingStep == 1;
+    NSInteger proposed = saved > 0 ? saved : (awake ? self.engine.currentNits : self.engine.maximumNits / 2);
+    [self.panel showWithMinimum:self.engine.minimumNits maximum:self.engine.maximumNits candidate:proposed
+                     savedFloor:saved ? @(saved) : nil current:awake ? @(self.engine.currentNits) : nil];
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    [self openPanel:nil]; return NO;
+}
+- (void)applicationWillTerminate:(NSNotification *)note {
+    [self.timer invalidate];
+    NSError *error = nil;
+    if (![self.engine restore:&error]) printError(error);
+}
+@end
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        NSString *mode = argc > 1 ? @(argv[1]) : @"";
+        NSError *error = nil;
+        if ([mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
+            TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
+            if (![engine refresh:&error]) { printError(error); return 1; }
+            NSDictionary *values = @{@"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
+                                     @"current":@(engine.currentNits), @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)};
+            NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
+            if (data) fwrite(data.bytes, 1, data.length, stdout);
+            puts("");
+            return 0;
+        }
+        if ([mode isEqualToString:@"--stop"]) return stopOwner();
+        if ([mode isEqualToString:@"--restore"]) {
+            int fd = openLock(NO);
+            if (fd < 0 && errno != ENOENT) return 1;
+            if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); fprintf(stderr,"请先退出亮度助手。\n"); return 1; }
+            TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
+            BOOL ok = [engine restore:&error];
+            if (!ok) printError(error);
+            if (fd >= 0) close(fd);
+            return ok ? 0 : 1;
+        }
+        if (mode.length && ![mode hasPrefix:@"-psn_"] && ![mode isEqualToString:@"--agent"] && ![mode isEqualToString:@"--show"]) {
+            fprintf(stderr, "Unknown argument: %s\n", argv[1]); return 2;
+        }
+        BOOL agentMode = [mode isEqualToString:@"--agent"];
+        int fd = openLock(YES);
+        if (fd < 0) { perror("app-instance.lock"); return 1; }
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            BOOL otherRunning = errno == EWOULDBLOCK;
+            if (otherRunning && !agentMode) notifyOwner(ShowPanel);
+            close(fd); return otherRunning ? 0 : 1;
+        }
+        if ([mode isEqualToString:@"--show"]) {
+            close(fd);
+            return [NSWorkspace.sharedWorkspace openURL:NSBundle.mainBundle.bundleURL] ? 0 : 1;
+        }
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        __attribute__((objc_precise_lifetime)) AppDelegate *delegate = [AppDelegate new];
+        delegate.agent = agentMode;
+        delegate.engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
+        NSApp.delegate = delegate;
+        [NSApp run];
+        close(fd);
+        return 0;
+    }
+}
