@@ -6,12 +6,15 @@ name='Touch Bar 亮度助手.app'
 label=local.touchbar-direct-sleep
 domain="gui/$(id -u)"
 library="$HOME/Library"
-apps="$HOME/Applications"
+personalApps="$HOME/Applications"
+sharedApps="/Applications"
+register="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 support="$library/Application Support/TouchBarDirectSleep"
 agents="$library/LaunchAgents"
 agent="$agents/$label.plist"
-app="$apps/$name"
-exe="$app/Contents/MacOS/TouchBarControl"
+personalApp="$personalApps/$name"
+sharedApp="$sharedApps/$name"
+relativeExe="Contents/MacOS/TouchBarControl"
 sourceApp="$bundle/$name"
 sourceExe="$sourceApp/Contents/MacOS/TouchBarControl"
 lock="$library/Application Support/.$label.install.lock"
@@ -56,6 +59,14 @@ wait_running() {
     done
     return 1
 }
+register_and_show() {
+    if [[ -x "$register" ]] && "$register" -f "$app"; then
+        "$exe" --show
+    else
+        # Opening the installed bundle also registers it with Launch Services.
+        /usr/bin/open "$app"
+    fi
+}
 ident() { /usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null; }
 
 (( EUID != 0 )) || die '请在自己的 Mac 桌面账户中双击安装。'
@@ -68,7 +79,7 @@ esac
 [[ "$(ident "$sourceApp")" == "$label.app" ]] || die '请完整解压 ZIP 后再运行安装程序。'
 /usr/bin/codesign --verify --strict "$sourceApp" || die '应用完整性检查失败。'
 "$sourceExe" --check || die '当前系统无法提供本版需要的触控栏亮度接口。'
-/bin/mkdir -p "$apps" "$agents" "$library/Application Support"
+/bin/mkdir -p "$agents" "$library/Application Support"
 /usr/bin/shlock -p $$ -f "$lock" || die '另一个安装或卸载操作正在进行。'
 scratch=''
 cleanup() {
@@ -76,6 +87,16 @@ cleanup() {
     /bin/rm -f -- "$lock"
 }
 trap cleanup EXIT
+# Keep the shared app visible to Finder and the system app launcher. If another
+# account owns this name or the directory is read-only, install for this user.
+apps="$personalApps"
+if [[ -w "$sharedApps" && ! -L "$sharedApp" ]] &&
+   { [[ ! -e "$sharedApp" ]] || { [[ -O "$sharedApp" ]] && [[ "$(ident "$sharedApp")" == "$label.app" ]]; }; }; then
+    apps="$sharedApps"
+fi
+/bin/mkdir -p "$apps"
+app="$apps/$name"
+exe="$app/$relativeExe"
 for owned in "$app" "$agent" "$support"; do [[ ! -L "$owned" ]] || die "发现符号链接，已停止安装：$owned"; done
 if [[ -e "$app" && "$(ident "$app")" != "$label.app" ]]; then die "同名应用已占用安装位置：$app"; fi
 wasLoaded=0
@@ -86,17 +107,16 @@ fi
 prior=''
 if [[ -e "$agent" ]]; then
     prior=$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$agent")
-    [[ "$prior" == "$exe" || "$prior" == "$support/direct-sleep" ]] || die '检测到其他程序占用同名启动项。'
-    [[ -x "$prior" ]] || die '旧启动项的程序文件缺失。'
+    [[ "$prior" == "$personalApp/$relativeExe" || "$prior" == "$sharedApp/$relativeExe" || "$prior" == "$support/direct-sleep" ]] || die '检测到其他程序占用同名启动项。'
 fi
 if [[ "$prior" == "$exe" ]] && [[ -d "$app" ]] && /usr/bin/diff -qr "$sourceApp" "$app" >/dev/null && running "$exe"; then
-    "$exe" --show
+    register_and_show || die '未能打开已安装的应用。'
     print '当前版本正在运行，已打开亮度面板。'
     exit 0
 fi
 scratch=$(/usr/bin/mktemp -d "$apps/.touchbar-upgrade.XXXXXXXX")
-/usr/bin/ditto "$sourceApp" "$scratch/new.app"
-/usr/bin/codesign --verify --strict "$scratch/new.app"
+/usr/bin/ditto "$sourceApp" "$scratch/$name"
+/usr/bin/codesign --verify --strict "$scratch/$name"
 draft="$scratch/new.plist"
 /usr/bin/plutil -create xml1 "$draft"
 /usr/bin/plutil -insert Label -string "$label" "$draft"
@@ -145,7 +165,7 @@ rollback() {
     if (( snapshot )); then
         if [[ -f "$scratch/old.state" ]]; then /bin/cp -p "$scratch/old.state" "$support/BrightnessState.plist"; else /bin/rm -f "$support/BrightnessState.plist"; fi
     fi
-    if (( stopped && wasLoaded )); then
+    if (( stopped && wasLoaded )) && [[ -x "$prior" ]]; then
         if ! bootstrap_agent || ! wait_running "$prior"; then
             print -u2 -r -- "原启动文件已恢复，暂未验证旧版运行。请重新登录或从备份目录检查：$scratch"
             /bin/rm -f -- "$lock"
@@ -164,8 +184,14 @@ fi
 "$sourceExe" --stop || die '原有亮度助手未能退出。'
 [[ ! -f "$support/BrightnessState.plist" ]] || /bin/cp -p "$support/BrightnessState.plist" "$scratch/old.state"
 snapshot=1
-if [[ -e "$app" ]]; then /bin/mv "$app" "$scratch/old.app"; fi
-/bin/mv "$scratch/new.app" "$app"
+if [[ -e "$app" ]]; then
+    [[ -O "$app" && ! -L "$app" && "$(ident "$app")" == "$label.app" ]] || die '目标位置的应用不属于当前账户。'
+    /bin/mv "$app" "$scratch/old.app"
+fi
+# -n with the parent as destination prevents a concurrent install from
+# replacing a bundle that appeared after the initial ownership check.
+/bin/mv -n "$scratch/$name" "$apps/"
+[[ ! -e "$scratch/$name" ]] || die '目标位置已被占用，请重试。'
 newApp=1
 agentStage=$(/usr/bin/mktemp "$agents/.$label.XXXXXXXX")
 /bin/cp -p "$draft" "$agentStage"
@@ -177,10 +203,17 @@ for f in "${savedFiles[@]}"; do /bin/cp -p "$bundle/Uninstall.command" "$support
 bootstrap_agent || die '未能注册新版登录项。'
 newJob=1
 wait_running "$exe" || die '新版后台进程未能持续运行。'
-"$exe" --show || die '亮度面板未能打开。'
+register_and_show || die '亮度面板未能打开。'
 trap cleanup EXIT
 trap - HUP INT TERM
 if [[ "$prior" == "$support/direct-sleep" ]]; then
     /bin/rm -f -- "$support/direct-sleep" "$support/direct-sleep.m"
 fi
-print '安装成功。通过菜单栏图标或个人“应用程序”中的“Touch Bar 亮度助手”可以再次打开滑块。'
+# Only retire the earlier per-user copy if the old job actually pointed at it.
+if [[ "$app" != "$personalApp" && "$prior" == "$personalApp/$relativeExe" &&
+      -d "$personalApp" && ! -L "$personalApp" && -O "$personalApp" &&
+      "$(ident "$personalApp")" == "$label.app" ]]; then
+    "$register" -u "$personalApp" >/dev/null 2>&1 || true
+    /bin/rm -rf -- "$personalApp"
+fi
+print -r -- "安装成功：$app。可以从启动台打开“Touch Bar 亮度助手”。"

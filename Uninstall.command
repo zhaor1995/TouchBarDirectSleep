@@ -7,22 +7,35 @@ name='Touch Bar 亮度助手.app'
 library="$HOME/Library"
 support="$library/Application Support/TouchBarDirectSleep"
 agent="$library/LaunchAgents/$label.plist"
-app="$HOME/Applications/$name"
-exe="$app/Contents/MacOS/TouchBarControl"
+personalApp="$HOME/Applications/$name"
+sharedApp="/Applications/$name"
+relativeExe="Contents/MacOS/TouchBarControl"
+register="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 lock="$library/Application Support/.$label.install.lock"
 die() { print -u2 -r -- "$1"; exit 1; }
 ident() { /usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null; }
 (( EUID != 0 )) || die '请在安装工具的桌面账户中运行卸载程序。'
-for owned in "$app" "$support" "$agent"; do [[ ! -L "$owned" ]] || die "发现符号链接，已停止卸载：$owned"; done
+for owned in "$support" "$agent"; do [[ ! -L "$owned" ]] || die "发现符号链接，已停止卸载：$owned"; done
 /usr/bin/shlock -p $$ -f "$lock" || die '另一个安装或卸载操作正在进行。'
 trap '/bin/rm -f -- "$lock"' EXIT
-if [[ ! -e "$app" && ! -e "$agent" && ! -e "$support" ]]; then print '当前账户未安装亮度助手。'; exit 0; fi
-if [[ -e "$app" && "$(ident "$app")" != "$label.app" ]]; then die '同名应用的标识不同，卸载已停止。'; fi
+# The current account's launch agent records which app this install owns.
+app="$personalApp"
 if [[ -e "$agent" ]]; then
     prior=$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$agent")
-    [[ "$prior" == "$exe" || "$prior" == "$support/direct-sleep" ]] || die '启动项路径不匹配，卸载已停止。'
+    case "$prior" in
+        "$sharedApp/$relativeExe") app="$sharedApp" ;;
+        "$personalApp/$relativeExe"|"$support/direct-sleep") ;;
+        *) die '启动项路径不匹配，卸载已停止。' ;;
+    esac
 elif /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
     die '同名后台项目没有对应的安装记录。'
+fi
+if [[ ! -e "$app" && ! -e "$agent" && ! -e "$support" ]]; then print '当前账户未安装亮度助手。'; exit 0; fi
+# A shared installation can be replaced by an administrator or another user.
+# Never run or delete that replacement; use the copy in this package to restore.
+exe=''
+if [[ -d "$app" && ! -L "$app" && -O "$app" && "$(ident "$app")" == "$label.app" ]]; then
+    exe="$app/$relativeExe"
 fi
 if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then /bin/launchctl bootout "$domain/$label"; fi
 helper="$exe"
@@ -38,6 +51,9 @@ elif [[ -x "$support/direct-sleep" ]]; then
     "$support/direct-sleep" --wake || true
 fi
 /bin/rm -f -- "$agent" "$support/BrightnessState.plist" "$support/app-instance.lock" "$support/direct-sleep" "$support/direct-sleep.m" "$support/Uninstall.command" "$support/恢复系统息屏.command"
-if [[ -d "$app" ]]; then /bin/rm -rf -- "$app"; fi
+if [[ -n "$exe" && -d "$app" && ! -L "$app" && -O "$app" && "$(ident "$app")" == "$label.app" ]]; then
+    "$register" -u "$app" >/dev/null 2>&1 || true
+    /bin/rm -rf -- "$app"
+fi
 if [[ -d "$support" ]]; then /bin/rmdir "$support" 2>/dev/null || true; fi
 print '已卸载。Touch Bar 亮度与息屏已恢复为原来的设置。'

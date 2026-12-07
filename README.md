@@ -7,7 +7,7 @@
 ## 安装
 
 1. 在 [GitHub Releases](https://github.com/zhaor1995/TouchBarDirectSleep/releases/latest) 的 **Assets** 中下载 `TouchBarDirectSleep-版本号.zip`。
-2. 完整解压 ZIP，双击 `Install.command`。应用会安装到当前账户的“应用程序”文件夹，随登录启动。1.0 用户也可以用此安装包升级。
+2. 完整解压 ZIP，双击 `Install.command`。安装器优先使用访达的“应用程序”文件夹（`/Applications`）。该位置不可写或同名应用由其他用户管理时，会安装到个人“应用程序”文件夹（`~/Applications`）。安装完成后可在启动台搜索“Touch Bar 亮度助手”，也可从菜单栏打开。已有版本可直接升级，亮度下限会保留。
 
 发布包采用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请确认文件来源后参照 [Apple 的开启说明](https://support.apple.com/zh-cn/102445)。
 
