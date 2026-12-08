@@ -10,7 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
                 maximum:(NSInteger)maximum
               candidate:(NSInteger)candidate
              savedFloor:(nullable NSNumber *)savedFloor
-                current:(nullable NSNumber *)current;
+                current:(nullable NSNumber *)current
+             nativeIdle:(BOOL)nativeIdle;
 - (void)updateCurrent:(nullable NSNumber *)current;
 - (void)showError:(NSString *)message;
 - (void)close;

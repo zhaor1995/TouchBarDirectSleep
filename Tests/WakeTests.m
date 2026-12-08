@@ -33,6 +33,8 @@
 @end
 
 @implementation TestEngine
+// Exercise Apple Silicon policy even when this suite runs on an Intel Mac.
+- (id)newIntelBackend { return nil; }
 - (double)uptime { return self.clock; }
 - (double)idleSeconds { return self.idle; }
 - (BOOL)canWakePanel { return self.wakeAllowed; }

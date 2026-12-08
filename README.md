@@ -2,11 +2,11 @@
 
 # Touch Bar 亮度助手
 
-如果你的 MacBook Pro 在触控栏变暗时闪白，可以用这个菜单栏工具找出面板能稳定显示的最低亮度。保存下限后，助手会控制亮屏亮度，并在闲置约 50 秒时让 Touch Bar 直接熄灭，跳过息屏前的渐暗过程。
+如果你的 MacBook Pro 在触控栏变暗时闪白，可以用这个菜单栏工具找出面板能稳定显示的最低亮度。保存下限后，助手会控制亮屏亮度。M1、M2 机型在闲置约 50 秒后直接息屏，Intel 测试版由 macOS 处理闲置调暗、息屏和唤醒。
 
 ## 安装
 
-1. 在 [GitHub Releases](https://github.com/zhaor1995/TouchBarDirectSleep/releases/latest) 的 **Assets** 中下载 `TouchBarDirectSleep-版本号.zip`。
+1. Intel 用户可下载 [2.1.0 Intel 测试包](https://github.com/zhaor1995/TouchBarDirectSleep/releases/download/v2.1.0-beta.1/TouchBarDirectSleep-2.1.0.zip)。M1、M2 用户也可从[稳定版发布页](https://github.com/zhaor1995/TouchBarDirectSleep/releases/latest)下载 ZIP。
 2. 完整解压 ZIP，双击 `Install.command`。安装器优先使用访达的“应用程序”文件夹（`/Applications`）。该位置不可写或同名应用由其他用户管理时，会安装到个人“应用程序”文件夹（`~/Applications`）。安装完成后可在启动台搜索“Touch Bar 亮度助手”，也可从菜单栏打开。已有版本可直接升级，亮度下限会保留。
 
 发布包采用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请确认文件来源后参照 [Apple 的开启说明](https://support.apple.com/zh-cn/102445)。
@@ -20,7 +20,7 @@
 
 退出助手会恢复原来的自动或手动亮度模式。若要移除应用、登录启动项和校准设置，双击安装包中的 `Uninstall.command`。
 
-## 开盖后触控栏不亮
+## M1、M2 开盖后触控栏不亮
 
 如果触摸有反应，面板却一直是黑的，可在菜单栏选择“恢复黑屏的触控栏…”。点击“恢复显示”后，内建和外接屏幕会短暂熄灭，工具会在约 5 秒后请求唤醒。按系统设置，你可能需要解锁。
 
@@ -28,12 +28,22 @@
 
 ## 兼容性
 
+安装包要求 macOS 11.3 或更高版本。测试包同时包含 x86_64 和 arm64 可执行代码。
+
 | 机型 | 验证情况 |
 | --- | --- |
+| 带 Touch Bar 的 Intel MacBook Pro，T2，2018–2020 年 | 亮度校准测试版。安装前只读检查专用背光设备和亮度范围，实际止闪效果待验证 |
+| 带 Touch Bar 的 Intel MacBook Pro，T1，2016–2017 年 | 使用不同的硬件接口，本版尚未适配 |
 | 13 英寸 MacBook Pro，M1，2020 年 | 已在 macOS 15.5 上实测亮度校准和直接息屏 |
 | 13 英寸 MacBook Pro，M2，2022 年 | 支持试用，尚待实机验证 |
 
-每块面板的稳定亮度都可能不同。这个方法用于低亮度触发的闪烁，其他原因造成的闪烁仍可能出现。程序使用 macOS 的非公开 Touch Bar 接口，系统升级可能影响兼容性。
+Intel 测试版维持使用中的亮度下限，系统闲置调暗期间仍可能闪烁。在解压目录中运行下面的命令可做只读检查，识别成功会返回设备接口、亮度范围和息屏策略。协议参考 [Intel/T2 背光实测记录](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/blob/main/docs/TECHNICAL.md#intelt2-backend)。
+
+```sh
+"./Touch Bar 亮度助手.app/Contents/MacOS/TouchBarControl" --check
+```
+
+每块面板的稳定亮度都可能不同。这个方法用于低亮度触发的闪烁，其他原因造成的闪烁仍可能出现。系统升级可能影响兼容性。
 
 ## 从源码构建
 

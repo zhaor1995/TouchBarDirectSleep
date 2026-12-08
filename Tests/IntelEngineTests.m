@@ -1,0 +1,123 @@
+// Exercises the production calibration and durable recovery logic with an
+// in-memory T2 Backlight. Neither HID nor CoreBrightness is opened.
+#import "../Sources/TBEngine.h"
+#import "../Sources/TBIntelHID.h"
+#import <assert.h>
+
+@interface MockHID : TBIntelHID
+@property(nonatomic) BOOL automaticMode;
+@property(nonatomic) NSInteger step;
+@property(nonatomic) uint32_t level;
+@property(nonatomic) NSUInteger writes;
+@property(nonatomic) BOOL rejectWrite;
+@property(nonatomic) uint32_t readbackDeficit;
+@end
+
+@implementation MockHID
+- (BOOL)refresh:(NSError **)error { (void)error; return YES; }
+- (uint32_t)minimumMilliNits { return 11899; }
+- (uint32_t)maximumMilliNits { return 357099; }
+- (uint32_t)currentMilliNits { return self.level; }
+- (NSInteger)powerStep { return self.step; }
+- (BOOL)isAutomatic { return self.automaticMode; }
+- (BOOL)setManualMilliNits:(uint32_t)level error:(NSError **)error {
+    (void)error;
+    assert(self.step==1 && level>=self.minimumMilliNits && level<=self.maximumMilliNits);
+    if (self.rejectWrite) return NO;
+    self.writes++;
+    self.level=level-self.readbackDeficit;
+    self.automaticMode=NO;
+    return YES;
+}
+- (BOOL)setAutomatic:(NSError **)error {
+    (void)error;
+    assert(self.step==1);
+    if (self.rejectWrite) return NO;
+    self.writes++;
+    self.automaticMode=YES;
+    return YES;
+}
+@end
+
+@interface TestIntelEngine : TBEngine
+@property(nonatomic,strong) MockHID *device;
+@property(nonatomic) double clock;
+@property(nonatomic) BOOL lidClosed;
+@end
+@implementation TestIntelEngine
+- (TBIntelHID *)newIntelBackend {
+    _device=[MockHID new];
+    _device.level=75999;
+    _device.automaticMode=YES;
+    _device.step=1;
+    return _device;
+}
+- (BOOL)canWakePanel { return !self.lidClosed; }
+- (double)uptime { return self.clock; }
+@end
+
+int main(int argc, char **argv) { @autoreleasepool {
+    assert(argc==2);
+    NSString *dir=@(argv[1]);
+    NSString *file=[dir stringByAppendingPathComponent:@"BrightnessState.plist"];
+    NSDictionary *armState=@{@"floor":@137,@"original":@{@"level":@0.23,@"automatic":@YES,@"minimum":@0}};
+    assert([armState writeToFile:file atomically:YES]);
+    TestIntelEngine *e=[[TestIntelEngine alloc] initWithStateDirectory:dir];
+    MockHID *hid=e.device;
+    assert(e.usesNativeIdle && e.savedFloor==0);
+    assert([e refresh:nil] && e.minimumNits==12 && e.maximumNits==357);
+    assert(e.panelPowerState==-1 && e.dimmingStep==1 && e.currentNits==76);
+    assert(hid.writes==0);
+
+    // First unconfirmed edit takes a durable snapshot. Cancel restores auto.
+    assert([e previewNits:120 error:nil] && hid.level==120000 && !hid.automaticMode);
+    assert([e cancelPreview:nil] && hid.automaticMode && !e.savedFloor);
+    hid.level=75999;
+    hid.automaticMode=NO;
+    assert([e saveFloor:90 error:nil] && e.savedFloor==90 && hid.level==90000);
+    NSDictionary *settings=[NSDictionary dictionaryWithContentsOfFile:file];
+    assert([settings[@"floor"] isEqual:armState[@"floor"]]);
+    assert([settings[@"original"] isEqual:armState[@"original"]]);
+    assert([settings[@"intelHID"][@"floor"] integerValue]==90);
+
+    assert([e previewNits:42 error:nil] && hid.level==42000);
+    hid.step=4;
+    NSUInteger writes=hid.writes;
+    assert(![e saveFloor:42 error:nil] && ![e cancelPreview:nil]);
+    assert(![e restore:nil] && hid.writes==writes);
+    for (hid.step=2; hid.step<=4; hid.step++) {
+        e.clock+=60;
+        assert([e tick:nil] && e.dimmingStep==hid.step && hid.writes==writes);
+        assert(![e previewNits:100 error:nil] && hid.writes==writes);
+    }
+    hid.step=1;
+    e.clock+=60;
+    assert([e tick:nil] && hid.level==90000);
+    assert([e previewNits:130 error:nil] && [e saveFloor:130 error:nil]);
+    hid.level=52000;
+    hid.automaticMode=YES;
+    e.clock+=2;
+    assert([e tick:nil] && hid.level==130000 && !hid.automaticMode);
+
+    e.lidClosed=YES;
+    writes=hid.writes;
+    assert(![e previewNits:42 error:nil] && ![e restore:nil] && hid.writes==writes);
+    e.lidClosed=NO;
+    // Readback failure retains the original manual brightness for a later retry.
+    hid.rejectWrite=YES;
+    assert(![e restore:nil]);
+    hid.rejectWrite=NO;
+    assert([e restore:nil] && !hid.automaticMode && hid.level==75999);
+    // Quantized readback can be within two nits of a successful write but
+    // below the selected floor. The engine makes one bounded correction.
+    hid.readbackDeficit=1000;
+    assert([e saveFloor:120 error:nil] && hid.level==120000);
+    assert([e restore:nil]);
+    // A near-maximum floor that the hardware cannot reproduce is never
+    // recorded as successful; cancellation leaves the prior valid floor.
+    assert(![e saveFloor:357 error:nil] && e.savedFloor==120);
+    TestIntelEngine *restarted=[[TestIntelEngine alloc] initWithStateDirectory:dir];
+    assert(restarted.savedFloor==120 && restarted.device.writes==0);
+    puts("Intel calibration, native idle and restoration regressions passed.");
+    return 0;
+} }

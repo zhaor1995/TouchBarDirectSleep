@@ -67,18 +67,16 @@ register_and_show() {
         /usr/bin/open "$app"
     fi
 }
-ident() { /usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null; }
+ident() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null; }
 
 (( EUID != 0 )) || die '请在自己的 Mac 桌面账户中双击安装。'
 /bin/launchctl print "$domain" >/dev/null 2>&1 || die '请登录桌面后再安装。'
-case "$(/usr/sbin/sysctl -n hw.model)" in
-    MacBookPro17,1) ;;
-    Mac14,7) print 'M2 款可试用，安装后请验证是否能直接息屏和唤亮。' ;;
-    *) die '本版适用于配有触控栏的 13 英寸 M1 或 M2 MacBook Pro。' ;;
-esac
+autoload -Uz is-at-least
+is-at-least 11.3 "$(SYSTEM_VERSION_COMPAT=0 /usr/bin/sw_vers -productVersion)" || die '需要 macOS 11.3 或更高版本。'
 [[ "$(ident "$sourceApp")" == "$label.app" ]] || die '请完整解压 ZIP 后再运行安装程序。'
 /usr/bin/codesign --verify --strict "$sourceApp" || die '应用完整性检查失败。'
-"$sourceExe" --check || die '当前系统无法提供本版需要的触控栏亮度接口。'
+# The app probes the Touch Bar hardware before the installer changes anything.
+"$sourceExe" --check || die '无法使用这台 Mac 的触控栏亮度接口，安装已停止。'
 /bin/mkdir -p "$agents" "$library/Application Support"
 /usr/bin/shlock -p $$ -f "$lock" || die '另一个安装或卸载操作正在进行。'
 scratch=''
@@ -106,7 +104,7 @@ if loaded; then
 fi
 prior=''
 if [[ -e "$agent" ]]; then
-    prior=$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$agent")
+    prior=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$agent")
     [[ "$prior" == "$personalApp/$relativeExe" || "$prior" == "$sharedApp/$relativeExe" || "$prior" == "$support/direct-sleep" ]] || die '检测到其他程序占用同名启动项。'
 fi
 if [[ "$prior" == "$exe" ]] && [[ -d "$app" ]] && /usr/bin/diff -qr "$sourceApp" "$app" >/dev/null && running "$exe"; then
@@ -118,14 +116,21 @@ scratch=$(/usr/bin/mktemp -d "$apps/.touchbar-upgrade.XXXXXXXX")
 /usr/bin/ditto "$sourceApp" "$scratch/$name"
 /usr/bin/codesign --verify --strict "$scratch/$name"
 draft="$scratch/new.plist"
-/usr/bin/plutil -create xml1 "$draft"
-/usr/bin/plutil -insert Label -string "$label" "$draft"
-/usr/bin/plutil -insert ProgramArguments -json '[]' "$draft"
+# Insert the executable as the first argument using Big Sur plutil. Encode the variable path as a string
+# so that XML characters in an account or directory name stay literal.
+cat > "$draft" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>local.touchbar-direct-sleep</string>
+    <key>ProgramArguments</key><array><string>--agent</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>
+PLIST
 /usr/bin/plutil -insert ProgramArguments.0 -string "$exe" "$draft"
-/usr/bin/plutil -insert ProgramArguments.1 -xml '<string>--agent</string>' "$draft"
-/usr/bin/plutil -insert RunAtLoad -bool YES "$draft"
-/usr/bin/plutil -insert KeepAlive -xml '<dict><key>SuccessfulExit</key><false/></dict>' "$draft"
-/usr/bin/plutil -insert LimitLoadToSessionType -string Aqua "$draft"
 /usr/bin/plutil -lint "$draft"
 [[ ! -f "$agent" ]] || /bin/cp -p "$agent" "$scratch/old.plist"
 savedFiles=('Uninstall.command' '恢复系统息屏.command')

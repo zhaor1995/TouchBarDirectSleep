@@ -13,7 +13,7 @@ relativeExe="Contents/MacOS/TouchBarControl"
 register="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 lock="$library/Application Support/.$label.install.lock"
 die() { print -u2 -r -- "$1"; exit 1; }
-ident() { /usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null; }
+ident() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null; }
 (( EUID != 0 )) || die '请在安装工具的桌面账户中运行卸载程序。'
 for owned in "$support" "$agent"; do [[ ! -L "$owned" ]] || die "发现符号链接，已停止卸载：$owned"; done
 /usr/bin/shlock -p $$ -f "$lock" || die '另一个安装或卸载操作正在进行。'
@@ -21,7 +21,7 @@ trap '/bin/rm -f -- "$lock"' EXIT
 # The current account's launch agent records which app this install owns.
 app="$personalApp"
 if [[ -e "$agent" ]]; then
-    prior=$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$agent")
+    prior=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$agent")
     case "$prior" in
         "$sharedApp/$relativeExe") app="$sharedApp" ;;
         "$personalApp/$relativeExe"|"$support/direct-sleep") ;;

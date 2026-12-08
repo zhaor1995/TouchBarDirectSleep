@@ -102,7 +102,7 @@ static NSString *Nits(NSNumber *number) {
     return button;
 }
 
-- (void)buildWindow {
+- (void)buildWindowWithNativeIdle:(BOOL)nativeIdle {
     CGFloat width = 520;
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, 480)
                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -159,13 +159,15 @@ static NSString *Nits(NSNumber *number) {
 
     self.currentLabel = Label(@"—", 15, NSFontWeightMedium, NSColor.labelColor);
     self.savedLabel = Label(@"尚未设置", 15, NSFontWeightMedium, NSColor.labelColor);
-    NSStackView *current = Stack(@[Label(@"当前系统读数", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), self.currentLabel],
+    NSStackView *current = Stack(@[Label(nativeIdle ? @"设备报告亮度" : @"当前系统读数", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), self.currentLabel],
                                  NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeLeading, 3);
     NSStackView *saved = Stack(@[Label(@"已保存下限", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), self.savedLabel],
                                NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeLeading, 3);
     NSStackView *metrics = Stack(@[current, saved], NSUserInterfaceLayoutOrientationHorizontal, NSLayoutAttributeTop, 12);
     metrics.distribution = NSStackViewDistributionFillEqually;
-    NSTextField *policy = Note(@"保存后由工具控制触控栏亮度。闲置约 50 秒后直接息屏，退出工具时恢复原亮度设置。");
+    NSTextField *policy = Note(nativeIdle
+        ? @"保存后，助手在使用触控栏时维持亮度下限。Intel 机型的闲置调暗、息屏和唤醒由 macOS 控制。"
+        : @"保存后由工具控制触控栏亮度。闲置约 50 秒后直接息屏，退出工具时恢复原亮度设置。");
     self.errorLabel = Note(@"");
     self.errorLabel.textColor = NSColor.systemRedColor;
     self.errorLabel.hidden = YES;
@@ -211,8 +213,9 @@ static NSString *Nits(NSNumber *number) {
                 maximum:(NSInteger)maximum
               candidate:(NSInteger)candidate
              savedFloor:(NSNumber *)savedFloor
-                current:(NSNumber *)current {
-    if (!self.window) [self buildWindow];
+                current:(NSNumber *)current
+             nativeIdle:(BOOL)nativeIdle {
+    if (!self.window) [self buildWindowWithNativeIdle:nativeIdle];
     if (!self.sessionActive) {
         self.slider.minValue = minimum;
         self.slider.maxValue = MAX(minimum, maximum);

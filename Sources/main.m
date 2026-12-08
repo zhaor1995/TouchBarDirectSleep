@@ -57,7 +57,7 @@ static int stopOwner(void) {
 @property(nonatomic, strong) TBEngine *engine;
 @property(nonatomic, strong) TBPanel *panel;
 @property(nonatomic, strong) NSStatusItem *item;
-@property(nonatomic, strong) NSMenuItem *status;
+@property(nonatomic, strong) NSMenuItem *status, *recoveryItem;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) dispatch_source_t terminateSignal;
 @property(nonatomic, copy) NSString *lastError;
@@ -79,8 +79,8 @@ static int stopOwner(void) {
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *calibrate = [menu addItemWithTitle:@"校准亮度…" action:@selector(openPanel:) keyEquivalent:@""];
     calibrate.target = self;
-    NSMenuItem *recover = [menu addItemWithTitle:@"恢复黑屏的触控栏…" action:@selector(recoverPanel:) keyEquivalent:@""];
-    recover.target = self;
+    self.recoveryItem = [menu addItemWithTitle:@"恢复黑屏的触控栏…" action:@selector(recoverPanel:) keyEquivalent:@""];
+    self.recoveryItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"退出亮度助手" action:@selector(terminate:) keyEquivalent:@"q"];
     self.item.menu = menu;
@@ -131,6 +131,7 @@ static int stopOwner(void) {
     if (self.panel.visible) [self.panel showError:message];
 }
 - (NSNumber *)currentReading {
+    if (self.engine.usesNativeIdle && self.engine.dimmingStep != 1) return nil;
     if (self.engine.panelPowerState == 0 ||
         (self.engine.panelPowerState < 0 && self.engine.dimmingStep == 4)) return nil;
     return @(self.engine.currentNits);
@@ -139,7 +140,7 @@ static int stopOwner(void) {
     if (self.displaySleeping) return;
     NSError *error = nil;
     BOOL ok = [self.engine tick:&error];
-    if (self.panel.visible) [self.panel updateCurrent:[self currentReading]];
+    if (self.panel.visible) [self.panel updateCurrent:ok ? [self currentReading] : nil];
     if (!ok) { [self report:error]; return; }
     if (self.lastError && self.panel.visible) [self.panel showError:@""];
     self.lastError = nil;
@@ -148,13 +149,18 @@ static int stopOwner(void) {
 - (void)wake:(NSNotification *)note { self.displaySleeping = NO; [self tick]; }
 - (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
+    self.recoveryItem.hidden = self.engine.usesNativeIdle;
     if (self.engine.directSleepSuspended) self.status.title = @"直接息屏已暂停 · 亮度下限已保留";
     else if (self.lastError) self.status.title = @"Touch Bar 暂时不可用";
-    else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
+    else if (self.engine.usesNativeIdle) {
+        self.status.title = self.engine.savedFloor
+            ? [NSString stringWithFormat:@"亮屏下限 %ld 尼特 · 系统息屏", (long)self.engine.savedFloor]
+            : @"系统息屏 · 尚未校准亮度";
+    } else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
     else self.status.title = @"直接息屏已启用 · 尚未校准亮度";
 }
 - (void)recoverPanel:(id)sender {
-    if (NSProcessInfo.processInfo.systemUptime < self.nextRecoveryAllowed) return;
+    if (self.engine.usesNativeIdle || NSProcessInfo.processInfo.systemUptime < self.nextRecoveryAllowed) return;
     NSAlert *alert = [NSAlert new];
     NSError *error = nil;
     if (![self.engine refresh:&error]) { [self report:error]; return; }
@@ -193,7 +199,7 @@ static int stopOwner(void) {
     BOOL awake = reading != nil;
     NSInteger proposed = saved > 0 ? saved : (awake ? self.engine.currentNits : self.engine.maximumNits / 2);
     [self.panel showWithMinimum:self.engine.minimumNits maximum:self.engine.maximumNits candidate:proposed
-                     savedFloor:saved ? @(saved) : nil current:reading];
+                     savedFloor:saved ? @(saved) : nil current:reading nativeIdle:self.engine.usesNativeIdle];
     if (self.lastError) [self.panel showError:self.lastError];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
@@ -214,7 +220,9 @@ int main(int argc, char **argv) {
         if ([mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
             TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
             if (![engine refresh:&error]) { printError(error); return 1; }
-            NSDictionary *values = @{@"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
+            NSDictionary *values = @{@"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
+                                     @"idlePolicy":engine.usesNativeIdle ? @"system" : @"direct",
+                                     @"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
                                      @"current":@(engine.currentNits), @"panelPower":@(engine.panelPowerState), @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)};
             NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
             if (data) fwrite(data.bytes, 1, data.length, stdout);
