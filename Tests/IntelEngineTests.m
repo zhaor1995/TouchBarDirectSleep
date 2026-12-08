@@ -20,6 +20,7 @@
 - (uint32_t)maximumMilliNits { return 357099; }
 - (uint32_t)currentMilliNits { return self.level; }
 - (NSInteger)powerStep { return self.step; }
+- (NSInteger)attenuationPermille { return 1000; }
 - (BOOL)isAutomatic { return self.automaticMode; }
 - (BOOL)setManualMilliNits:(uint32_t)level error:(NSError **)error {
     (void)error;

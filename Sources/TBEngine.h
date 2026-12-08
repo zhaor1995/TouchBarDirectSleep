@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL previewing;
 @property(nonatomic, readonly) BOOL directSleepSuspended; // A forced cutoff failed to wake in this run.
 - (NSDictionary *)intelDiagnostics; // Latest device reports from refresh:, no hardware writes.
+- (BOOL)checkCompatibility:(NSError *_Nullable *_Nullable)error; // Read-only installer probe.
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
 - (BOOL)previewNits:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)saveFloor:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;

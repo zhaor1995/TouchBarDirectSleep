@@ -13,5 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
 - (BOOL)setManualMilliNits:(uint32_t)target error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)setAutomatic:(NSError *_Nullable *_Nullable)error;
+// Current device-supplied type-1 ambient curve. Opaque plist suitable for journaling.
+- (nullable NSDictionary *)automaticCurve;
+- (nullable NSDictionary *)curve:(NSDictionary *)curve withFloorMilliNits:(uint32_t)floor;
+// Only replaces the luminance points of the expected curve on an awake panel.
+- (BOOL)replaceAutomaticCurve:(NSDictionary *)expected withCurve:(NSDictionary *)desired
+                        error:(NSError *_Nullable *_Nullable)error;
 @end
 NS_ASSUME_NONNULL_END

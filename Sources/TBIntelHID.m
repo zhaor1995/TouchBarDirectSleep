@@ -1,10 +1,19 @@
 #import "TBIntelHID.h"
 #import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hid/IOHIDTransaction.h>
 
 enum { TBPowerReport = 1, TBLevelReport = 3, TBModeReport = 4 };
 enum { TBPowerLength = 11, TBLevelLength = 14, TBModeLength = 116 };
 enum { TBManualMode = 1, TBAutomaticMode = 2, TBAbsoluteLevel = 2, TBReadLevel = 3 };
 static const uint32_t maxReadbackError = 2000; // milli-nits
+
+// Intel AppleUSBALS DFRCurve. Apple's transaction writes type 1, the point count,
+// the transition period and two 12-word vectors. E is illuminance, L is luminance.
+enum { TBCurveType = 0x44, TBCurveCount, TBCurvePeriod, TBCurveE, TBCurveL };
+enum { TBPointCapacity = 12, TBVectorLength = TBPointCapacity * sizeof(uint32_t) };
+static NSArray<NSString *> *curveKeys(void) {
+    return @[@"type", @"count", @"periodMilliSeconds", @"illuminance", @"luminance"];
+}
 
 static BOOL failed(NSError **error, NSString *message) {
     if (error) *error = [NSError errorWithDomain:@"TouchBarIntelHID" code:1
@@ -20,9 +29,11 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 
 @implementation TBIntelHID {
     IOHIDDeviceRef _device;
+    NSArray *_curveElements;
 }
 
 - (void)disconnect {
+    _curveElements = nil;
     if (_device) {
         IOHIDDeviceClose(_device, kIOHIDOptionsTypeNone);
         CFRelease(_device);
@@ -116,6 +127,8 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
     if (!data) return NO;
     uint8_t *p = data.mutableBytes;
     if (p[3] == mode) return YES;
+    [self readNativePower];
+    if (_powerStep != 1) return NO;
     p[3] = mode;
     if (![self sendReport:data]) return NO;
     NSData *verified = [self modeReport];
@@ -123,6 +136,8 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 }
 
 - (BOOL)writeLevel:(uint32_t)milliNits {
+    [self readNativePower];
+    if (_powerStep != 1) return NO;
     // Feature 3 GET reports selector 3; SET requires selector 2 and absolute milli-nits.
     uint8_t bytes[TBLevelLength] = {TBLevelReport, TBAbsoluteLevel};
     uint32_t encoded = CFSwapInt32HostToLittle(milliNits);
@@ -131,7 +146,7 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 }
 - (BOOL)setManualMilliNits:(uint32_t)target error:(NSError **)error {
     if (![self refresh:error]) return NO;
-    if (_powerStep == 2 || _powerStep == 3 || _powerStep == 4)
+    if (_powerStep != 1)
         return failed(error, @"请先轻触触控板唤亮 Touch Bar，再调整亮度。");
     if (target < _minimumMilliNits || target > _maximumMilliNits)
         return failed(error, @"亮度超出当前 Intel Touch Bar 的范围。");
@@ -139,13 +154,13 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
     BOOL wasAutomatic = _automatic;
     if (!wasAutomatic && previous == target) return YES;
     if ([self changeMode:TBManualMode] && [self writeLevel:target] &&
-        [self refresh:nil] && !_automatic && llabs((int64_t)_currentMilliNits - target) <= maxReadbackError)
+        [self refresh:nil] && _powerStep == 1 && !_automatic && llabs((int64_t)_currentMilliNits - target) <= maxReadbackError)
         return YES;
 
     // A failed SET or readback may already have changed the hardware. Restore the prior
     // manual setpoint, or give the automatic controller ownership again. The engine also
     // keeps its original snapshot on disk if the device is temporarily disconnected.
-    BOOL restored = [self connect:nil];
+    BOOL restored = [self refresh:nil] && _powerStep == 1;
     if (restored && wasAutomatic) restored = [self changeMode:TBAutomaticMode];
     if (restored && !wasAutomatic) restored = [self changeMode:TBManualMode] && [self writeLevel:previous];
     if (restored) restored = [self refresh:nil] && _automatic == wasAutomatic &&
@@ -155,14 +170,153 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 }
 - (BOOL)setAutomatic:(NSError **)error {
     if (![self refresh:error]) return NO;
-    if (_automatic) return YES;
-    if (_powerStep == 2 || _powerStep == 3 || _powerStep == 4)
+    if (_powerStep != 1)
         return failed(error, @"请先唤亮 Touch Bar，再恢复自动亮度。");
-    if ([self changeMode:TBAutomaticMode]) {
-        _automatic = YES;
-        return YES;
-    }
+    if (_automatic) return YES;
+    if ([self changeMode:TBAutomaticMode] && [self refresh:nil] && _powerStep == 1 && _automatic) return YES;
     [self disconnect];
     return failed(error, @"Intel Touch Bar 尚未确认自动亮度模式。");
+}
+
+// Resolve usages from the matched device descriptor. Do not assume report offsets,
+// or treat the range exported by usages 0x42/0x43 as a writable floor.
+- (NSArray *)curveElements {
+    if (!_device) return nil;
+    if (_curveElements) return _curveElements;
+    NSDictionary *match = @{@kIOHIDElementUsagePageKey: @0xff12,
+                            @kIOHIDElementTypeKey: @(kIOHIDElementTypeFeature),
+                            @kIOHIDElementReportIDKey: @(TBModeReport)};
+    NSArray *all = CFBridgingRelease(IOHIDDeviceCopyMatchingElements(_device, (__bridge CFDictionaryRef)match, 0));
+    NSMutableDictionary *byUsage = [NSMutableDictionary dictionary];
+    for (id item in all) {
+        IOHIDElementRef el = (__bridge IOHIDElementRef)item;
+        if (IOHIDElementGetType(el) != kIOHIDElementTypeFeature || IOHIDElementGetUsagePage(el) != 0xff12 ||
+            IOHIDElementGetReportID(el) != TBModeReport) continue;
+        uint32_t usage = IOHIDElementGetUsage(el);
+        if (usage < TBCurveType || usage > TBCurveL) continue;
+        // The HID parser can return scalar children alongside the full vector.
+        if (usage >= TBCurveE && IOHIDElementGetReportCount(el) < 2) continue;
+        if (byUsage[@(usage)]) return nil;
+        byUsage[@(usage)] = item;
+    }
+    if (byUsage.count != 5) return nil;
+    _curveElements = @[byUsage[@(TBCurveType)], byUsage[@(TBCurveCount)], byUsage[@(TBCurvePeriod)],
+                       byUsage[@(TBCurveE)], byUsage[@(TBCurveL)]];
+    return _curveElements;
+}
+
+// Report 4 has two adjacent 48-byte vectors at the end. Confirm both against
+// independently named HID elements before editing any byte; future layouts fall back.
+static BOOL hasCurveVectors(NSData *report, NSDictionary *curve) {
+    if (report.length != TBModeLength || [curve[@"illuminance"] length] != TBVectorLength ||
+        [curve[@"luminance"] length] != TBVectorLength) return NO;
+    const uint8_t *p = report.bytes;
+    return !memcmp(p + TBModeLength - TBVectorLength*2, [curve[@"illuminance"] bytes], TBVectorLength) &&
+           !memcmp(p + TBModeLength - TBVectorLength, [curve[@"luminance"] bytes], TBVectorLength);
+}
+
+// Read all fields in one input transaction. Keep unused vector entries and period
+// byte-for-byte, including when restoring a curve after a restart.
+- (NSDictionary *)readDeviceCurve {
+    NSArray *elements = [self curveElements];
+    if (!elements) return nil;
+    IOHIDTransactionRef tr = IOHIDTransactionCreate(NULL, _device, kIOHIDTransactionDirectionTypeInput, 0);
+    if (!tr) return nil;
+    for (id item in elements) IOHIDTransactionAddElement(tr, (__bridge IOHIDElementRef)item);
+    NSMutableDictionary *curve = [NSMutableDictionary dictionary];
+    NSArray *keys = curveKeys();
+    if (IOHIDTransactionCommit(tr) == kIOReturnSuccess) {
+        for (NSUInteger i = 0; i < elements.count; i++) {
+            IOHIDElementRef el = (__bridge IOHIDElementRef)elements[i];
+            IOHIDValueRef value = IOHIDTransactionGetValue(tr, el, 0);
+            if (!value) break;
+            if (i < 3) {
+                curve[keys[i]] = @(IOHIDValueGetIntegerValue(value));
+            } else {
+                if (IOHIDValueGetLength(value) != TBVectorLength || !IOHIDValueGetBytePtr(value)) break;
+                curve[keys[i]] = [NSData dataWithBytes:IOHIDValueGetBytePtr(value) length:TBVectorLength];
+            }
+        }
+    }
+    CFRelease(tr);
+    return curve.count == keys.count && hasCurveVectors([self modeReport], curve) ? curve : nil;
+}
+
+- (BOOL)validDeviceCurve:(NSDictionary *)curve {
+    if (![curve isKindOfClass:NSDictionary.class] || curve.count != 5) return NO;
+    for (NSString *key in @[@"type", @"count", @"periodMilliSeconds"]) {
+        NSNumber *n = curve[key];
+        if (![n isKindOfClass:NSNumber.class] || ![n isEqualToNumber:@(n.unsignedIntValue)]) return NO;
+    }
+    NSUInteger count = [curve[@"count"] unsignedIntegerValue];
+    NSData *lux = curve[@"illuminance"], *nits = curve[@"luminance"];
+    if ([curve[@"type"] unsignedIntegerValue] != 1 || count < 2 || count > TBPointCapacity ||
+        ![lux isKindOfClass:NSData.class] || lux.length != TBVectorLength ||
+        ![nits isKindOfClass:NSData.class] || nits.length != TBVectorLength) return NO;
+    const uint8_t *e = lux.bytes, *l = nits.bytes;
+    uint32_t previousLux = 0, previousNits = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        uint32_t x = littleEndianWord(e + i*4), y = littleEndianWord(l + i*4);
+        // The driver decodes these as signed milli-units. Only edit an ascending
+        // ambient curve with display values within this device's hardware range.
+        if (x > INT32_MAX || y > self.maximumMilliNits ||
+            (i && (x <= previousLux || y < previousNits))) return NO;
+        previousLux = x;
+        previousNits = y;
+    }
+    return previousNits >= self.minimumMilliNits;
+}
+
+- (NSDictionary *)automaticCurve {
+    NSDictionary *curve = [self readDeviceCurve];
+    return [self validDeviceCurve:curve] ? curve : nil;
+}
+
+- (NSDictionary *)curve:(NSDictionary *)curve withFloorMilliNits:(uint32_t)floor {
+    if (floor < self.minimumMilliNits || floor > self.maximumMilliNits || ![self validDeviceCurve:curve]) return nil;
+    NSMutableData *levels = [curve[@"luminance"] mutableCopy];
+    uint8_t *p = levels.mutableBytes;
+    uint32_t encoded = CFSwapInt32HostToLittle(floor);
+    for (NSUInteger i = 0; i < [curve[@"count"] unsignedIntegerValue]; i++) {
+        if (littleEndianWord(p + i*4) < floor) memcpy(p + i*4, &encoded, sizeof(encoded));
+    }
+    NSMutableDictionary *result = [curve mutableCopy];
+    result[@"luminance"] = [levels copy];
+    return [result copy];
+}
+
+- (BOOL)writeDeviceCurve:(NSDictionary *)desired replacing:(NSDictionary *)expected {
+    NSMutableData *report = [[self modeReport] mutableCopy];
+    if (!hasCurveVectors(report, expected) || ![[self automaticCurve] isEqual:expected] ||
+        ![[self modeReport] isEqual:report]) return NO;
+    // Preserve mode, range, period, other fields and inactive points. A partial
+    // output-element transaction may synthesize defaults for unspecified fields.
+    [report replaceBytesInRange:NSMakeRange(TBModeLength - TBVectorLength, TBVectorLength)
+                      withBytes:[desired[@"luminance"] bytes]];
+    [self readNativePower];
+    if (self.powerStep != 1) return NO;
+    [self sendReport:report];
+    // The device can commit before returning an I/O error. Verify the complete
+    // report, including fields this operation must leave intact.
+    return [[self modeReport] isEqual:report];
+}
+
+- (BOOL)replaceAutomaticCurve:(NSDictionary *)expected withCurve:(NSDictionary *)desired error:(NSError **)error {
+    if (![self refresh:error]) return NO;
+    if (self.powerStep != 1) return failed(error, @"触控栏正在调暗或息屏，已推迟自动亮度设置。");
+    if (![self validDeviceCurve:expected] || ![self validDeviceCurve:desired])
+        return failed(error, @"此设备的自动亮度曲线暂不可用。");
+    for (NSString *key in @[@"type", @"count", @"periodMilliSeconds", @"illuminance"]) {
+        if (![expected[key] isEqual:desired[key]]) return failed(error, @"设备自动亮度曲线的结构已改变。");
+    }
+    NSUInteger used = [expected[@"count"] unsignedIntegerValue] * sizeof(uint32_t);
+    const uint8_t *before = [expected[@"luminance"] bytes], *after = [desired[@"luminance"] bytes];
+    if (memcmp(before + used, after + used, TBVectorLength - used) ||
+        ![[self automaticCurve] isEqual:expected]) return failed(error, @"设备自动亮度曲线已更新。");
+    if ([expected isEqual:desired]) return YES;
+    // Readback is authoritative even if the caller lost the acknowledgement. On
+    // disagreement, the engine retains its journal for reconciliation on a fresh sample.
+    return ([self writeDeviceCurve:desired replacing:expected] && [[self automaticCurve] isEqual:desired]) ||
+           failed(error, @"设备暂未确认新的自动亮度曲线。");
 }
 @end

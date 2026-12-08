@@ -131,7 +131,10 @@ static int stopOwner(void) {
     if (self.panel.visible) [self.panel showError:message];
 }
 - (NSNumber *)currentReading {
-    if (self.engine.usesNativeIdle && self.engine.dimmingStep != 1) return nil;
+    if (self.engine.usesNativeIdle) {
+        NSNumber *milliNits = [self.engine intelDiagnostics][@"estimatedMilliNits"];
+        return milliNits ? @(milliNits.doubleValue / 1000.0) : nil;
+    }
     if (self.engine.panelPowerState == 0 ||
         (self.engine.panelPowerState < 0 && self.engine.dimmingStep == 4)) return nil;
     return @(self.engine.currentNits);
@@ -140,7 +143,7 @@ static int stopOwner(void) {
     if (self.displaySleeping) return;
     NSError *error = nil;
     BOOL ok = [self.engine tick:&error];
-    if (self.panel.visible) [self.panel updateCurrent:ok ? [self currentReading] : nil];
+    if (self.panel.visible) [self.panel updateCurrent:(ok || self.engine.usesNativeIdle) ? [self currentReading] : nil];
     if (!ok) { [self report:error]; return; }
     if (self.lastError && self.panel.visible) [self.panel showError:@""];
     self.lastError = nil;
@@ -151,11 +154,19 @@ static int stopOwner(void) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     self.recoveryItem.hidden = self.engine.usesNativeIdle;
     if (self.engine.directSleepSuspended) self.status.title = @"直接息屏已暂停 · 亮度下限已保留";
-    else if (self.lastError) self.status.title = @"Touch Bar 暂时不可用";
+    else if (self.lastError) self.status.title = self.engine.savedFloor ?
+        [NSString stringWithFormat:@"下限 %ld 尼特 · 尚未确认生效", (long)self.engine.savedFloor] : @"Touch Bar 暂时不可用";
     else if (self.engine.usesNativeIdle) {
-        self.status.title = self.engine.savedFloor
-            ? [NSString stringWithFormat:@"下限 %ld 尼特 · 系统息屏", (long)self.engine.savedFloor]
-            : @"系统息屏 · 尚未校准亮度";
+        NSString *condition = [self.engine intelDiagnostics][@"floorStatus"];
+        if (!self.engine.savedFloor) self.status.title = @"尚未设置亮度下限";
+        else {
+            NSString *state = @"等待读取设备";
+            if ([condition isEqual:@"verified"]) state = @"估算亮度已达标";
+            else if ([condition isEqual:@"below"]) state = @"正在补偿亮度";
+            else if ([condition isEqual:@"off"]) state = @"触控栏已息屏";
+            else if ([condition isEqual:@"preview"]) state = @"正在预览";
+            self.status.title = [NSString stringWithFormat:@"下限 %ld 尼特 · %@", (long)self.engine.savedFloor, state];
+        }
     } else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
     else self.status.title = @"直接息屏已启用 · 尚未校准亮度";
 }
@@ -197,7 +208,7 @@ static int stopOwner(void) {
     NSInteger saved = self.engine.savedFloor;
     NSNumber *reading = [self currentReading];
     BOOL awake = reading != nil;
-    NSInteger proposed = saved > 0 ? saved : (awake ? self.engine.currentNits : self.engine.maximumNits / 2);
+    NSInteger proposed = saved > 0 ? saved : (awake ? reading.integerValue : self.engine.maximumNits / 2);
     [self.panel showWithMinimum:self.engine.minimumNits maximum:self.engine.maximumNits candidate:proposed
                      savedFloor:saved ? @(saved) : nil current:reading nativeIdle:self.engine.usesNativeIdle];
     if (self.lastError) [self.panel showError:self.lastError];
@@ -224,7 +235,8 @@ int main(int argc, char **argv) {
             do { @autoreleasepool {
                 NSError *readError=nil;
                 NSMutableDictionary *values=[NSMutableDictionary dictionary];
-                if ([engine refresh:&readError]) {
+                BOOL ready=[mode isEqual:@"--check"] ? [engine checkCompatibility:&readError] : [engine refresh:&readError];
+                if (ready) {
                     [values addEntriesFromDictionary:@{
                         @"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
                         @"idlePolicy":engine.usesNativeIdle ? @"guard-dim-native-off" : @"direct",

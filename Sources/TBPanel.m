@@ -36,7 +36,16 @@ static NSView *Spacer(void) {
 }
 
 static NSString *Nits(NSNumber *number) {
-    return number ? [NSString stringWithFormat:@"%ld 尼特", (long)number.integerValue] : @"—";
+    if (!number) return @"—";
+    static NSNumberFormatter *formatter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSNumberFormatter new];
+        formatter.numberStyle = NSNumberFormatterDecimalStyle;
+        formatter.maximumFractionDigits = 3;
+        formatter.usesGroupingSeparator = NO;
+    });
+    return [NSString stringWithFormat:@"%@ 尼特", [formatter stringFromNumber:number]];
 }
 
 @interface TBPrecisionSlider : NSSlider
@@ -159,14 +168,14 @@ static NSString *Nits(NSNumber *number) {
 
     self.currentLabel = Label(@"—", 15, NSFontWeightMedium, NSColor.labelColor);
     self.savedLabel = Label(@"尚未设置", 15, NSFontWeightMedium, NSColor.labelColor);
-    NSStackView *current = Stack(@[Label(nativeIdle ? @"设备报告亮度" : @"当前系统读数", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), self.currentLabel],
+    NSStackView *current = Stack(@[Label(nativeIdle ? @"调暗后估算亮度" : @"当前系统读数", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), self.currentLabel],
                                  NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeLeading, 3);
     NSStackView *saved = Stack(@[Label(@"已保存下限", 12, NSFontWeightRegular, NSColor.secondaryLabelColor), self.savedLabel],
                                NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeLeading, 3);
     NSStackView *metrics = Stack(@[current, saved], NSUserInterfaceLayoutOrientationHorizontal, NSLayoutAttributeTop, 12);
     metrics.distribution = NSStackViewDistributionFillEqually;
     NSTextField *policy = Note(nativeIdle
-        ? @"保存后保留高于下限的亮度。Intel 触控栏进入闲置调暗时，助手会尝试恢复正常亮度，随后由系统息屏。"
+        ? @"保存后，助手按设备亮度和系统调暗系数守住下限。高于下限可以继续调暗，息屏和唤醒由 macOS 控制。"
         : @"保存后由工具控制触控栏亮度。闲置约 50 秒后直接息屏，退出工具时恢复原亮度设置。");
     self.errorLabel = Note(@"");
     self.errorLabel.textColor = NSColor.systemRedColor;

@@ -12,6 +12,7 @@
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableData *> *reports;
 @property (nonatomic) NSUInteger levelWrites, modeWrites;
 @property (nonatomic) BOOL ignoreNextLevel, failAfterNextLevel, ignoreNextMode;
+@property (nonatomic) BOOL sleepAfterNextMode, sleepAfterFailedLevel;
 @property (nonatomic) int roundingError;
 @end
 
@@ -53,6 +54,10 @@ static NSMutableData *makeReport(uint8_t reportID, NSUInteger size) {
         self.modeWrites++;
         if (self.ignoreNextMode) { self.ignoreNextMode = NO; return YES; }
         self.reports[@4] = [data mutableCopy];
+        if (self.sleepAfterNextMode) {
+            self.sleepAfterNextMode = NO;
+            ((uint8_t *)self.reports[@1].mutableBytes)[2] = 4;
+        }
         return YES;
     }
     assert(p[0] == 3 && data.length == 14 && p[1] == 2);
@@ -62,7 +67,11 @@ static NSMutableData *makeReport(uint8_t reportID, NSUInteger size) {
     uint32_t value;
     memcpy(&value, p + 2, 4);
     store32(self.reports[@3].mutableBytes, 2, CFSwapInt32LittleToHost(value) + self.roundingError);
-    if (self.failAfterNextLevel) { self.failAfterNextLevel = NO; return NO; }
+    if (self.failAfterNextLevel) {
+        self.failAfterNextLevel = NO;
+        if (self.sleepAfterFailedLevel) ((uint8_t *)self.reports[@1].mutableBytes)[2] = 4;
+        return NO;
+    }
     return YES;
 }
 @end
@@ -88,6 +97,7 @@ static void testParsingAndSleep(void) {
     assert([hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
     [hid.reports removeObjectForKey:@1];
     assert([hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
+    assert(![hid setManualMilliNits:120000 error:nil] && ![hid setAutomatic:nil]);
     [hid.reports[@3] setLength:13];
     assert(![hid refresh:nil]);
     assert(!hid.modeWrites && !hid.levelWrites);
@@ -126,6 +136,15 @@ static void testOwnershipAndRecovery(void) {
     assert(![hid setManualMilliNits:100000 error:nil] && hid.automatic);
     hid.ignoreNextLevel = YES;
     assert(![hid setManualMilliNits:100000 error:nil] && hid.automatic);
+    hid = [FixtureHID new];
+    hid.sleepAfterNextMode = YES;
+    assert(![hid setManualMilliNits:100000 error:nil]);
+    assert(hid.modeWrites == 1 && hid.levelWrites == 0 && hid.powerStep == 4);
+    hid = [FixtureHID new];
+    hid.failAfterNextLevel = YES;
+    hid.sleepAfterFailedLevel = YES;
+    assert(![hid setManualMilliNits:100000 error:nil]);  // do not roll back an off panel
+    assert(hid.modeWrites == 1 && hid.levelWrites == 1 && hid.powerStep == 4);
 }
 int main(void) {
     @autoreleasepool {
