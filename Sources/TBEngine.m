@@ -9,6 +9,8 @@
 
 @interface NSObject (TBHardware)
 - (int)getDFRDisplayID;
+- (void)flushPropertyCache;
+- (BOOL)dimToStep:(long long)step withPeriod:(float)period andCoefficient:(float)coefficient;
 - (long long)getDimmingStep;
 - (BOOL)dimToStep:(long long)step withPeriod:(float)period;
 - (id)copyPropertyForKey:(id)key andDisplay:(unsigned long long)display;
@@ -67,8 +69,13 @@ static io_registry_entry_t findBacklight(void) {
     BOOL _previewing, _switchedOff, _protectionActive, _directSleepSuspended;
     double _previousIdle, _nextHealthCheck;
     unsigned int _lowReadings, _wakeAttempts;
-    NSInteger _rejectedIntelFloor, _rejectedIntelReading;
+    NSInteger _rejectedIntelFloor;
+    uint32_t _rejectedIntelMilliNits;
     double _nextWakeAttempt;
+    NSInteger _systemStep;
+    NSUInteger _intelDimAttempts;
+    double _nextIntelDimAttempt, _intelNormalSince;
+    NSError *_intelDimError, *_lastIntelPollError;
     NSDictionary *_beforePreview;
 }
 
@@ -102,8 +109,10 @@ static io_registry_entry_t findBacklight(void) {
                 state = root[@"intelHID"] ?: @{};
             }
             if ([state isKindOfClass:NSDictionary.class] && (!state[@"original"] || validSnapshot(state[@"original"])) &&
-                (!state[@"floor"] || [state[@"floor"] isKindOfClass:NSNumber.class])) {
+                (!state[@"floor"] || [state[@"floor"] isKindOfClass:NSNumber.class]) &&
+                (!_intel || !state[@"editBaseline"] || (state[@"original"] && validSnapshot(state[@"editBaseline"])))) {
                 _state = state;
+                if (_intel) _beforePreview = state[@"editBaseline"];
             } else {
                 _loadError = error ?: [NSError errorWithDomain:@"TouchBarDirectSleep" code:2
                     userInfo:@{NSLocalizedDescriptionKey:@"无法读取先前的亮度设置，已停止更改触控栏。"}];
@@ -138,11 +147,7 @@ static io_registry_entry_t findBacklight(void) {
     return YES;
 }
 
-- (NSInteger)intelDimmingStep {
-    NSInteger step=_intel.powerStep;
-    if (step>=1 && step<=4) return step;
-    // On firmware that only accepts output report 1, ask the native DFR
-    // service for its logical idle state. Never send a power command to it.
+- (NSInteger)intelSystemDimmingStep {
     static dispatch_once_t once;
     dispatch_once(&once,^{
         dlopen("/System/Library/PrivateFrameworks/DFRBrightness.framework/DFRBrightness",RTLD_NOW);
@@ -152,8 +157,84 @@ static io_registry_entry_t findBacklight(void) {
         if (!methodMatches(d,@selector(getDimmingStep),"q16@0:8")) return -1;
         _dimming=[d new];
     }
-    step=[_dimming getDimmingStep];
+    if ([_dimming respondsToSelector:@selector(flushPropertyCache)]) [_dimming flushPropertyCache];
+    NSInteger step=[_dimming getDimmingStep];
     return step>=1 && step<=4 ? step : -1;
+}
+
+- (NSInteger)intelDimmingStep {
+    NSInteger hid=_intel.powerStep;
+    _systemStep=[self intelSystemDimmingStep];
+    // Firmware and TouchBarServer can observe a transition at different times.
+    // A reported OFF takes precedence even if the other source still reports dim.
+    if (hid==4 || _systemStep==4) return 4;
+    if (hid==2 || hid==3) return hid;
+    if (_systemStep==2 || _systemStep==3) return _systemStep;
+    return (hid==1 || _systemStep==1) ? 1 : -1;
+}
+
+- (NSDictionary *)intelDiagnostics {
+    if (!_intel) return @{};
+    return @{@"hidStep":@(_intel.powerStep), @"systemStep":@(_systemStep),
+             @"rawFactorPermille":@(_intel.attenuationPermille),
+             @"reportedMilliNits":@(_intel.currentMilliNits), @"automatic":@(_intel.isAutomatic)};
+}
+
+- (BOOL)intelSessionAllowsCorrection {
+    NSDictionary *session=CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] &&
+           ![session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
+- (BOOL)leaveIntelDimStep:(NSError **)error {
+    // A DFR dimming step command does not synthesize input or call turnOn.
+    // Where supported, explicitly restore the normal factor with the normal step.
+    if (methodMatches([_dimming class], @selector(dimToStep:withPeriod:andCoefficient:), "B32@0:8q16f24f28")) {
+        if ([_dimming dimToStep:1 withPeriod:0.0f andCoefficient:1.0f]) return YES;
+    } else if (methodMatches([_dimming class], @selector(dimToStep:withPeriod:), "B28@0:8q16f24")) {
+        if ([_dimming dimToStep:1 withPeriod:0.0f]) return YES;
+    }
+    return fail(error,@"系统未接受 Intel 触控栏的调暗保护请求。");
+}
+
+- (BOOL)needsIntelDimCorrection {
+    // At normal step, use the coefficient only as a risk estimate. Both sources
+    // must confirm that the panel is active. Zero can be an off transition.
+    NSInteger factor=_intel.attenuationPermille;
+    return _dimmingStep==2 || _dimmingStep==3 ||
+           (_dimmingStep==1 && _intel.powerStep==1 && _systemStep==1 && factor>0 && factor<1000 &&
+            (uint64_t)_intel.currentMilliNits*(NSUInteger)factor < (uint64_t)self.savedFloor*1000000);
+}
+
+- (BOOL)protectIntelDimStepAt:(double)now error:(NSError **)error {
+    if (![self needsIntelDimCorrection]) {
+        if (_dimmingStep==4 || (_intelNormalSince>0 && now-_intelNormalSince>=2)) {
+            _intelDimAttempts=0;
+            _nextIntelDimAttempt=0;
+        }
+        if (!_intelNormalSince) _intelNormalSince=now;
+        _intelDimError=nil;
+        return YES;
+    }
+    _intelNormalSince=0;
+    if (!self.savedFloor || _previewing || ![self canWakePanel] || ![self intelSessionAllowsCorrection]) return YES;
+    if (now>=_nextIntelDimAttempt && _intelDimAttempts<3) {
+        // Recheck immediately before the write. The native off timer remains
+        // in charge and can expire between two regular samples.
+        if (![self refresh:error]) return NO;
+        if (![self needsIntelDimCorrection] || ![self canWakePanel] || ![self intelSessionAllowsCorrection]) return YES;
+        _nextIntelDimAttempt=now+(1U<<_intelDimAttempts);
+        _intelDimAttempts++;
+        _intelDimError=nil;
+        NSError *rejection=nil;
+        if (![self leaveIntelDimStep:&rejection]) _intelDimError=rejection;
+    } else if (_intelDimAttempts>=3 && now>=_nextIntelDimAttempt && !_intelDimError) {
+        NSError *unconfirmed=nil;
+        fail(&unconfirmed,@"Intel 触控栏持续报告调暗，暂时无法确认下限保护。请使用安装包中的亮度诊断记录状态。");
+        _intelDimError=unconfirmed;
+    }
+    if (_intelDimError && error) *error=_intelDimError;
+    return _intelDimError==nil;
 }
 
 - (BOOL)connect:(NSError **)error {
@@ -227,7 +308,7 @@ static io_registry_entry_t findBacklight(void) {
             return nil;
         }
         // This HID interface has no minimum-level register. The engine
-        // enforces the floor while active and leaves native idle untouched.
+        // enforces the active floor and separately handles the idle dimming step.
         return @{@"automatic":@(_intel.isAutomatic),@"level":@(level),@"minimum":@0};
     }
     NSDictionary *brightness=[self value:@"DisplayBrightness"];
@@ -261,7 +342,7 @@ static io_registry_entry_t findBacklight(void) {
            (_dimmingStep==0 && _panelPowerState>=0) || fail(error,@"触控栏暂未就绪，请稍后重试。");
 }
 - (BOOL)requireIntelActive:(NSError **)error {
-    return !_intel || (_dimmingStep==1 && [self canWakePanel]) || fail(error,@"触控栏正在息屏或调暗，请先轻触唤亮再试。");
+    return !_intel || (_dimmingStep==1 && [self canWakePanel] && [self intelSessionAllowsCorrection]) || fail(error,@"触控栏正在息屏或调暗，请先轻触唤亮再试。");
 }
 - (BOOL)rememberOriginal:(NSError **)error {
     if (_state[@"original"]) return YES;
@@ -298,18 +379,26 @@ static io_registry_entry_t findBacklight(void) {
     NSDictionary *original=_state[@"original"];
     double minimum=MAX([self levelForNits:nits],[original[@"minimum"] doubleValue]);
     double desired=MAX(minimum,reference);
-    if (![self manualLevel:desired minimum:minimum error:error]) return NO;
-    // A HID command can round down within its transport tolerance. For a
-    // floor (unlike a preview), require the displayed integer nits to meet it.
-    if (_intel && lround(_intel.currentMilliNits/1000.0)<nits) {
-        uint32_t target=(uint32_t)nits*1000;
+    uint32_t target=(uint32_t)nits*1000;
+    // A preview temporarily takes manual control. Give the original
+    // automatic controller back the panel before evaluating its own level.
+    if (_intel && [_beforePreview[@"automatic"] boolValue] && !_intel.isAutomatic) {
+        if (![self requireIntelActive:error] || ![_intel setAutomatic:error] ||
+            ![self refresh:error] || ![self requireIntelActive:error]) return NO;
+    }
+    BOOL useAutomatic=_intel && _intel.isAutomatic && (!_beforePreview || [_beforePreview[@"automatic"] boolValue]);
+    if (useAutomatic) desired=minimum;
+    BOOL autoMeetsFloor=useAutomatic && _intel.currentMilliNits>=target;
+    if (!autoMeetsFloor && ![self manualLevel:desired minimum:minimum error:error]) return NO;
+    // Transport tolerates quantization; the floor comparison uses the full
+    // milli-nit report. A rounded UI value can conceal a sub-threshold panel.
+    if (_intel && _intel.currentMilliNits<target) {
         uint32_t corrected=MIN(_intel.maximumMilliNits,target+MIN(2000U,target-_intel.currentMilliNits));
         double level=(corrected/1000.0-_panelMin)/(_panelMax-_panelMin);
         if (![self manualLevel:level minimum:minimum error:error]) return NO;
-        NSInteger measured=lround(_intel.currentMilliNits/1000.0);
-        if (measured<nits) {
+        if (_intel.currentMilliNits<target) {
             _rejectedIntelFloor=nits;
-            _rejectedIntelReading=measured;
+            _rejectedIntelMilliNits=_intel.currentMilliNits;
             return fail(error,@"Intel 触控栏的亮度读数仍低于所选下限。");
         }
     }
@@ -324,8 +413,10 @@ static io_registry_entry_t findBacklight(void) {
     if (_beforePreview) return YES;
     NSDictionary *before=[self snapshot:error];
     if (!before) return NO;
-    if (!_state[@"original"]) {
-        NSMutableDictionary *next=[_state mutableCopy]; next[@"original"]=before;
+    if (!_state[@"original"] || _intel) {
+        NSMutableDictionary *next=[_state mutableCopy];
+        if (!next[@"original"]) next[@"original"]=before;
+        if (_intel) next[@"editBaseline"]=before;
         if (![self writeState:next error:error]) return NO;
     }
     _beforePreview=before;
@@ -356,7 +447,11 @@ static io_registry_entry_t findBacklight(void) {
     double preEdit=[_beforePreview[@"level"] doubleValue];
     // An independent bright setpoint survives calibration. If the current level
     // was supplied by the old floor, selecting a lower one releases that bound.
-    if (!self.savedFloor || preEdit>[self levelForNits:self.savedFloor]+1.0/(_panelMax-_panelMin)) {
+    if (_intel) {
+        double previousFloor=[self levelForNits:self.savedFloor];
+        BOOL atPreviousFloor=self.savedFloor>0 && fabs(preEdit-previousFloor)*(_panelMax-_panelMin)<0.0005;
+        reference=atPreviousFloor ? MIN(reference,preEdit) : preEdit;
+    } else if (!self.savedFloor || preEdit>[self levelForNits:self.savedFloor]+1.0/(_panelMax-_panelMin)) {
         reference=MAX(reference,preEdit);
     }
     if (![self applyFloor:nits reference:reference error:error]) {
@@ -369,12 +464,13 @@ static io_registry_entry_t findBacklight(void) {
         return fail(error,@"触控栏尚未亮起，未保存本次下限。");
     }
     double required=MAX([self levelForNits:nits],[_state[@"original"][@"minimum"] doubleValue]);
-    if (!applied || [applied[@"automatic"] boolValue] || (_intel && _currentNits<nits) || (!_intel && [applied[@"minimum"] doubleValue]+1e-4<required) ||
+    if (!applied || (!_intel && [applied[@"automatic"] boolValue]) || (_intel && _intel.currentMilliNits<(uint32_t)nits*1000) || (!_intel && [applied[@"minimum"] doubleValue]+1e-4<required) ||
         [applied[@"level"] doubleValue]+MAX(1e-4,[self levelTolerance])<required) {
         [self cancelPreview:nil];
         return fail(error,@"系统尚未确认亮度下限，请稍后重试。");
     }
     NSMutableDictionary *next=[_state mutableCopy]; next[@"floor"]=@(nits);
+    if (_intel) [next removeObjectForKey:@"editBaseline"];
     if (![self writeState:next error:error]) {
         [self cancelPreview:nil];
         return NO;
@@ -389,6 +485,11 @@ static io_registry_entry_t findBacklight(void) {
     if (![self refresh:error]) return NO;
     double reference=[_beforePreview[@"level"] doubleValue];
     BOOL ok=[self applyFloor:self.savedFloor reference:reference error:error];
+    if (ok && _intel) {
+        NSMutableDictionary *next=[_state mutableCopy];
+        [next removeObjectForKey:@"editBaseline"];
+        ok=[self writeState:next error:error];
+    }
     if (ok) _beforePreview=nil;
     return ok;
 }
@@ -455,6 +556,7 @@ static io_registry_entry_t findBacklight(void) {
         (![original[@"automatic"] boolValue] && fabs([restored[@"level"] doubleValue]-[original[@"level"] doubleValue])>MAX(.002,[self levelTolerance])))
         return fail(error,@"尚未确认原有亮度已恢复，已保留恢复记录。");
     NSMutableDictionary *next=[_state mutableCopy]; [next removeObjectForKey:@"original"];
+    if (_intel) [next removeObjectForKey:@"editBaseline"];
     if (![self writeState:next error:error]) return NO;
     [self wakeOnRemovalIfNeeded:YES];
     _beforePreview=nil;
@@ -490,16 +592,31 @@ static io_registry_entry_t findBacklight(void) {
 - (BOOL)tick:(NSError **)error {
     double now=[self uptime];
     BOOL health=now>=_nextHealthCheck;
-    if (_intel && !health) return YES;
+    if (!_intel) return [self pollAt:now health:health error:error];
+    if (health) {
+        NSError *failure=nil;
+        _nextHealthCheck=now+(self.savedFloor ? 0.4 : 1.0);
+        if (![self pollAt:now health:YES error:&failure] && !failure)
+            fail(&failure,@"Intel 亮度助手尚未确认设备状态。");
+        _lastIntelPollError=failure;
+    }
+    if (_lastIntelPollError && error) *error=_lastIntelPollError;
+    return _lastIntelPollError==nil;
+}
+
+- (BOOL)pollAt:(double)now health:(BOOL)health error:(NSError **)error {
     if (health || !_display) {
         if (![self refresh:error]) { _protectionActive=NO; return NO; }
-        _nextHealthCheck=now+1.0;
+        if (!_intel) _nextHealthCheck=now+1.0;
     } else {
         _dimmingStep=[_dimming getDimmingStep];
     }
     if (_intel) {
-        // Trust the hardware dimming state, including immediately after wake.
-        // There is no power or dimming write on the Intel path.
+        if (![self canWakePanel] || ![self intelSessionAllowsCorrection]) {
+            _intelDimError=nil;
+            return YES;
+        }
+        if (![self protectIntelDimStepAt:now error:error]) return NO;
         if (_dimmingStep!=1) { _rejectedIntelFloor=0; return YES; }
     } else if (![self handleDirectSleepAt:now error:error]) return NO;
     if (!_previewing && _beforePreview && ![self cancelPreview:error]) return NO;
@@ -509,17 +626,24 @@ static io_registry_entry_t findBacklight(void) {
         if (!current) return NO;
         // Retry on explicit calibration, changed readback, or a new wake. An
         // unreachable hardware level must not cause repeated writes each tick.
-        if (_intel && _rejectedIntelFloor==self.savedFloor && _currentNits==_rejectedIntelReading &&
+        if (_intel && _rejectedIntelFloor==self.savedFloor && _intel.currentMilliNits==_rejectedIntelMilliNits &&
             ![current[@"automatic"] boolValue]) return fail(error,@"Intel 触控栏的亮度读数仍低于所选下限。");
         _rejectedIntelFloor=0;
+        if (_intel) {
+            if (![self rangeCheck:self.savedFloor error:error]) return NO;
+            if (_intel.currentMilliNits<(uint32_t)self.savedFloor*1000)
+                return [self applyFloor:self.savedFloor reference:[current[@"level"] doubleValue] error:error];
+            _protectionActive=YES;
+            return YES;
+        }
         double minimum=MAX([self levelForNits:self.savedFloor],[_state[@"original"][@"minimum"] doubleValue]);
-        if (!_protectionActive || [current[@"automatic"] boolValue] || (_intel && _currentNits<self.savedFloor) ||
+        if (!_protectionActive || [current[@"automatic"] boolValue] ||
             [current[@"level"] doubleValue]+[self levelTolerance]<minimum ||
-            (!_intel && fabs([current[@"minimum"] doubleValue]-minimum)>1e-5)) {
+            fabs([current[@"minimum"] doubleValue]-minimum)>1e-5) {
             // Crash recovery may find a calibration preview active. Use its pre-session baseline.
             double ref=_protectionActive?[current[@"level"] doubleValue]:[_state[@"original"][@"level"] doubleValue];
             if (![self applyFloor:self.savedFloor reference:ref error:error]) return NO;
-        } else if (!_intel && [self idleSeconds]<50 && ![self needsWake] && _panelPowerState>0 &&
+        } else if ([self idleSeconds]<50 && ![self needsWake] && _panelPowerState>0 &&
                    _currentNits<self.savedFloor && self.savedFloor-_currentNits<=2) {
             // Only correct panel quantization near the floor. A power-off marker
             // or a stale reading must never ratchet the setpoint to maximum.

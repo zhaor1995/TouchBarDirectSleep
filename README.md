@@ -2,11 +2,11 @@
 
 # Touch Bar 亮度助手
 
-如果你的 MacBook Pro 在触控栏变暗时闪白，可以用这个菜单栏工具找出面板能稳定显示的最低亮度。保存下限后，助手会控制亮屏亮度。M1、M2 机型在闲置约 50 秒后直接息屏，Intel 测试版由 macOS 处理闲置调暗、息屏和唤醒。
+如果你的 MacBook Pro 在触控栏变暗时闪白，可以用这个菜单栏工具找出面板能稳定显示的最低亮度。保存下限后，助手会控制亮屏亮度。M1、M2 机型在闲置约 50 秒后直接息屏，Intel 测试版在检测到闲置调暗后尝试恢复正常亮度，最终息屏和唤醒仍由 macOS 控制。
 
 ## 安装
 
-1. Intel 用户可下载 [2.1.0 Intel 测试包](https://github.com/zhaor1995/TouchBarDirectSleep/releases/download/v2.1.0-beta.1/TouchBarDirectSleep-2.1.0.zip)。M1、M2 用户也可从[稳定版发布页](https://github.com/zhaor1995/TouchBarDirectSleep/releases/latest)下载 ZIP。
+1. Intel 用户可下载 [2.1.1 Intel 测试包](https://github.com/zhaor1995/TouchBarDirectSleep/releases/download/v2.1.1-beta.1/TouchBarDirectSleep-2.1.1.zip)。M1、M2 用户也可从[稳定版发布页](https://github.com/zhaor1995/TouchBarDirectSleep/releases/latest)下载 ZIP。
 2. 完整解压 ZIP，双击 `Install.command`。安装器优先使用访达的“应用程序”文件夹（`/Applications`）。该位置不可写或同名应用由其他用户管理时，会安装到个人“应用程序”文件夹（`~/Applications`）。安装完成后可在启动台搜索“Touch Bar 亮度助手”，也可从菜单栏打开。已有版本可直接升级，亮度下限会保留。
 
 发布包采用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请确认文件来源后参照 [Apple 的开启说明](https://support.apple.com/zh-cn/102445)。
@@ -37,7 +37,11 @@
 | 13 英寸 MacBook Pro，M1，2020 年 | 已在 macOS 15.5 上实测亮度校准和直接息屏 |
 | 13 英寸 MacBook Pro，M2，2022 年 | 支持试用，尚待实机验证 |
 
-Intel 测试版维持使用中的亮度下限，系统闲置调暗期间仍可能闪烁。在解压目录中运行下面的命令可做只读检查，识别成功会返回设备接口、亮度范围和息屏策略。协议参考 [Intel/T2 背光实测记录](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/blob/main/docs/TECHNICAL.md#intelt2-backend)。
+Intel 版会分别检查设备报告的亮度和系统调暗状态。保存 60 尼特后，原有自动亮度高于下限时继续由系统调节；设备读数低于下限时，助手切到手动模式并请求至少 60 尼特。进入闲置调暗时单独请求恢复正常亮度。轮询和系统响应之间可能短暂变暗。设备已经报告息屏时，助手会等待系统唤醒。
+
+如果仍然频闪，先保存下限，在解压目录双击“亮度诊断.command”。使用几秒后让触控栏自然息屏，再轻触唤亮，记下出现白闪的大致秒数。90 秒后访达会显示本地记录，包含设备亮度、调暗步骤和可用时的调光系数。记录反映驱动状态，实体面板的白闪需要同时观察。
+
+在解压目录中运行下面的命令可做只读检查，识别成功会返回设备接口、亮度范围和息屏策略。协议参考 [Intel/T2 背光实测记录](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/blob/main/docs/TECHNICAL.md#intelt2-backend)。
 
 ```sh
 "./Touch Bar 亮度助手.app/Contents/MacOS/TouchBarControl" --check

@@ -12,7 +12,7 @@ static BOOL failed(NSError **error, NSString *message) {
     return NO;
 }
 
-static uint32_t milliNitsAt(const uint8_t *bytes) {
+static uint32_t littleEndianWord(const uint8_t *bytes) {
     uint32_t value;
     memcpy(&value, bytes, sizeof(value));
     return CFSwapInt32LittleToHost(value);
@@ -69,7 +69,7 @@ static uint32_t milliNitsAt(const uint8_t *bytes) {
     const uint8_t *p = data.bytes;
     if (p[0] != TBModeReport || p[1] != 1 || p[2] != 0 ||
         (p[3] != TBManualMode && p[3] != TBAutomaticMode)) return nil;
-    uint32_t low = milliNitsAt(p + 4), high = milliNitsAt(p + 8);
+    uint32_t low = littleEndianWord(p + 4), high = littleEndianWord(p + 8);
     if (!low || high > 2000000 || low >= high || high - low <= 1000) return nil;
     return data;
 }
@@ -79,32 +79,35 @@ static uint32_t milliNitsAt(const uint8_t *bytes) {
     if (level.length != TBLevelLength) return NO;
     const uint8_t *l = level.bytes, *m = mode.bytes;
     if (l[0] != TBLevelReport || l[1] != TBReadLevel) return NO;
-    uint32_t low = milliNitsAt(m + 4), high = milliNitsAt(m + 8), current = milliNitsAt(l + 2);
-    if (current < low || current > high) return NO;
+    uint32_t low = littleEndianWord(m + 4), high = littleEndianWord(m + 8), current = littleEndianWord(l + 2);
+    // A dimmed or sleeping panel can report less than the minimum selectable active setpoint.
+    BOOL nativeDimOrOff = _powerStep >= 2 && _powerStep <= 4;
+    if ((current < low && !nativeDimOrOff) || current > high) return NO;
     _minimumMilliNits = low;
     _maximumMilliNits = high;
     _currentMilliNits = current;
     _automatic = m[3] == TBAutomaticMode;
     return YES;
 }
-- (NSInteger)nativeStep {
+- (void)readNativePower {
+    _powerStep = -1;
+    _attenuationPermille = -1;
     NSData *data = [self report:TBPowerReport length:TBPowerLength];
-    if (data.length != TBPowerLength) return -1;
+    if (data.length != TBPowerLength) return;
     const uint8_t *p = data.bytes;
-    if (p[0] != TBPowerReport) return -1;
-    switch (p[2]) {
-        case 1: case 2: case 3: case 4: return p[2];
-        default: return -1;
-    }
+    if (p[0] != TBPowerReport || p[2] < 1 || p[2] > 4) return;
+    _powerStep = p[2];
+    uint32_t factor = littleEndianWord(p + 7);
+    if (factor <= 1000) _attenuationPermille = factor;
 }
 - (BOOL)refresh:(NSError **)error {
     if (![self connect:error]) return NO;
     NSData *mode = [self modeReport];
+    [self readNativePower];
     if (!mode || ![self applyReadings:mode]) {
         [self disconnect];
         return failed(error, @"Intel Touch Bar 未返回兼容的亮度和模式报告。");
     }
-    _powerStep = [self nativeStep];
     return YES;
 }
 

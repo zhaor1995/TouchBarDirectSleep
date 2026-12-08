@@ -154,7 +154,7 @@ static int stopOwner(void) {
     else if (self.lastError) self.status.title = @"Touch Bar 暂时不可用";
     else if (self.engine.usesNativeIdle) {
         self.status.title = self.engine.savedFloor
-            ? [NSString stringWithFormat:@"亮屏下限 %ld 尼特 · 系统息屏", (long)self.engine.savedFloor]
+            ? [NSString stringWithFormat:@"下限 %ld 尼特 · 系统息屏", (long)self.engine.savedFloor]
             : @"系统息屏 · 尚未校准亮度";
     } else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
     else self.status.title = @"直接息屏已启用 · 尚未校准亮度";
@@ -217,16 +217,30 @@ int main(int argc, char **argv) {
         NSString *mode = argc > 1 ? @(argv[1]) : @"";
         NSError *error = nil;
         if ([mode isEqualToString:@"--delayed-display-wake"]) return [TBDisplayRecovery performDelayedWake];
-        if ([mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
+        BOOL trace=[mode isEqualToString:@"--diagnose"];
+        if (trace || [mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
             TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
-            if (![engine refresh:&error]) { printError(error); return 1; }
-            NSDictionary *values = @{@"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
-                                     @"idlePolicy":engine.usesNativeIdle ? @"system" : @"direct",
-                                     @"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
-                                     @"current":@(engine.currentNits), @"panelPower":@(engine.panelPowerState), @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)};
-            NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
-            if (data) fwrite(data.bytes, 1, data.length, stdout);
-            puts("");
+            NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
+            do { @autoreleasepool {
+                NSError *readError=nil;
+                NSMutableDictionary *values=[NSMutableDictionary dictionary];
+                if ([engine refresh:&readError]) {
+                    [values addEntriesFromDictionary:@{
+                        @"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
+                        @"idlePolicy":engine.usesNativeIdle ? @"guard-dim-native-off" : @"direct",
+                        @"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
+                        @"current":@(engine.currentNits), @"panelPower":@(engine.panelPowerState),
+                        @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)}];
+                    [values addEntriesFromDictionary:[engine intelDiagnostics]];
+                } else if (!trace) { printError(readError); return 1; }
+                else values[@"error"]=readError.localizedDescription ?: @"设备读数暂不可用";
+                if (trace) values[@"elapsedSeconds"]=@(NSProcessInfo.processInfo.systemUptime-start);
+                NSData *data=[NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
+                if (!data || fwrite(data.bytes,1,data.length,stdout)!=data.length) return 1;
+                puts("");
+                fflush(stdout);
+                if (trace) [NSThread sleepForTimeInterval:0.5];
+            } } while (trace && NSProcessInfo.processInfo.systemUptime-start<90);
             return 0;
         }
         if ([mode isEqualToString:@"--stop"]) return stopOwner();

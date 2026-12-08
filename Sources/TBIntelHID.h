@@ -8,6 +8,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) uint32_t currentMilliNits;
 @property(nonatomic, readonly, getter=isAutomatic) BOOL automatic;
 @property(nonatomic, readonly) NSInteger powerStep; // Reported native step, -1 if unavailable.
+// Raw report 1 coefficient, or -1 if unavailable. Device coefficient, not an optical luminance reading.
+@property(nonatomic, readonly) NSInteger attenuationPermille;
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
 - (BOOL)setManualMilliNits:(uint32_t)target error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)setAutomatic:(NSError *_Nullable *_Nullable)error;

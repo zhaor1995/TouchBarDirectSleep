@@ -30,8 +30,8 @@ done
 /usr/bin/iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --all-architectures --strict "$app"
-/bin/cp Install.command Uninstall.command README.txt LICENSE "$package/"
-/bin/cp Info.plist Install.command Uninstall.command README.txt README.md LICENSE build.command "$package/Source/"
+/bin/cp Install.command Uninstall.command 亮度诊断.command README.txt LICENSE "$package/"
+/bin/cp Info.plist Install.command Uninstall.command 亮度诊断.command README.txt README.md LICENSE build.command "$package/Source/"
 /bin/cp -R Sources Tests "$package/Source/"
 /bin/cp "$master" "$package/Source/Assets/AppIcon.png"
 /usr/bin/find "$package" -name .DS_Store -delete

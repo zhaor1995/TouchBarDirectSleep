@@ -11,6 +11,7 @@
 @property(nonatomic) NSUInteger writes;
 @property(nonatomic) BOOL rejectWrite;
 @property(nonatomic) uint32_t readbackDeficit;
+@property(nonatomic) uint32_t automaticLevel;
 @end
 
 @implementation MockHID
@@ -35,6 +36,7 @@
     if (self.rejectWrite) return NO;
     self.writes++;
     self.automaticMode=YES;
+    if (self.automaticLevel) self.level=self.automaticLevel;
     return YES;
 }
 @end
@@ -52,9 +54,49 @@
     _device.step=1;
     return _device;
 }
+- (NSInteger)intelSystemDimmingStep { return self.device.step; }
+- (BOOL)intelSessionAllowsCorrection { return YES; }
+- (BOOL)leaveIntelDimStep:(NSError **)error { (void)error; return YES; }
 - (BOOL)canWakePanel { return !self.lidClosed; }
 - (double)uptime { return self.clock; }
 @end
+
+static void testActiveFloor(NSString *dir) {
+    TestIntelEngine *e=[[TestIntelEngine alloc] initWithStateDirectory:dir];
+    MockHID *hid=e.device;
+    assert([e saveFloor:60 error:nil] && hid.level==75999 && hid.automaticMode && hid.writes==0);
+    hid.level=135100; e.clock+=2;
+    assert([e tick:nil] && hid.level==135100 && hid.automaticMode && hid.writes==0);
+
+    // Displayed as 60 nits, but still below the reported flicker threshold.
+    hid.readbackDeficit=1;
+    hid.level=59999; e.clock+=2;
+    assert([e tick:nil] && hid.level==60000 && !hid.automaticMode && hid.writes==2);
+    e.clock+=2;
+    assert([e tick:nil] && hid.writes==2);
+
+    // A brighter independent setting survives a crash and restart.
+    e=[[TestIntelEngine alloc] initWithStateDirectory:dir];
+    hid=e.device; hid.level=151234; hid.automaticMode=NO;
+    assert([e tick:nil] && hid.level==151234 && hid.writes==0);
+    // An interrupted, unconfirmed preview recovers its own pre-edit level.
+    assert([e previewNits:220 error:nil]);
+    e=[[TestIntelEngine alloc] initWithStateDirectory:dir];
+    hid=e.device; hid.level=220000; hid.automaticMode=NO;
+    assert([e tick:nil] && hid.level==151234 && !hid.automaticMode && e.savedFloor==60);
+
+    // Give native auto back its controller after a preview. Clamp only if
+    // the automatic brightness actually falls below the selected floor.
+    hid.level=90555; hid.automaticMode=YES; hid.automaticLevel=91234;
+    assert([e previewNits:65 error:nil] && [e saveFloor:65 error:nil]);
+    assert(hid.automaticMode && hid.level==91234 && e.savedFloor==65);
+    hid.automaticLevel=70001;
+    assert([e previewNits:22 error:nil] && [e cancelPreview:nil]);
+    assert(hid.automaticMode && hid.level==70001 && e.savedFloor==65);
+    hid.automaticLevel=50000;
+    assert([e previewNits:70 error:nil] && [e saveFloor:70 error:nil]);
+    assert(!hid.automaticMode && hid.level==70000 && e.savedFloor==70);
+}
 
 int main(int argc, char **argv) { @autoreleasepool {
     assert(argc==2);
@@ -118,6 +160,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(![e saveFloor:357 error:nil] && e.savedFloor==120);
     TestIntelEngine *restarted=[[TestIntelEngine alloc] initWithStateDirectory:dir];
     assert(restarted.savedFloor==120 && restarted.device.writes==0);
+    testActiveFloor([dir stringByAppendingPathComponent:@"active-floor"]);
     puts("Intel calibration, native idle and restoration regressions passed.");
     return 0;
 } }

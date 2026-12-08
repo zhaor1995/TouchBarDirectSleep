@@ -37,6 +37,7 @@ static NSMutableData *makeReport(uint8_t reportID, NSUInteger size) {
         ((uint8_t *)level.mutableBytes)[1] = 3;
         store32(level.mutableBytes, 2, 137250);
         ((uint8_t *)power.mutableBytes)[2] = 1;
+        store32(power.mutableBytes, 7, 1000);
     }
     return self;
 }
@@ -69,12 +70,24 @@ static NSMutableData *makeReport(uint8_t reportID, NSUInteger size) {
 static void testParsingAndSleep(void) {
     FixtureHID *hid = [FixtureHID new];
     assert([hid refresh:nil] && hid.minimumMilliNits == 11899 && hid.maximumMilliNits == 357099);
-    assert(hid.currentMilliNits == 137250 && hid.automatic && hid.powerStep == 1);
-    ((uint8_t *)hid.reports[@1].mutableBytes)[2] = 4;
-    assert([hid refresh:nil] && hid.powerStep == 4);
-    assert(![hid setManualMilliNits:150000 error:nil] && !hid.modeWrites && !hid.levelWrites);
+    assert(hid.currentMilliNits == 137250 && hid.automatic && hid.powerStep == 1 && hid.attenuationPermille == 1000);
+    for (uint8_t step = 2; step <= 4; ++step) {
+        uint32_t coefficient = step == 4 ? 0 : 150;
+        ((uint8_t *)hid.reports[@1].mutableBytes)[2] = step;
+        store32(hid.reports[@1].mutableBytes, 7, coefficient);
+        store32(hid.reports[@3].mutableBytes, 2, step == 4 ? 0 : 5500);
+        assert([hid refresh:nil] && hid.powerStep == step && hid.attenuationPermille == coefficient);
+        assert(![hid setManualMilliNits:150000 error:nil] && !hid.modeWrites && !hid.levelWrites);
+    }
+    ((uint8_t *)hid.reports[@1].mutableBytes)[2] = 1;
+    assert(![hid refresh:nil]); // Active step plus impossible active setpoint.
+    store32(hid.reports[@3].mutableBytes, 2, 137250);
+    store32(hid.reports[@1].mutableBytes, 7, UINT32_MAX);
+    assert([hid refresh:nil] && hid.powerStep == 1 && hid.attenuationPermille == -1);
+    [hid.reports[@1] setLength:10];
+    assert([hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
     [hid.reports removeObjectForKey:@1];
-    assert([hid refresh:nil] && hid.powerStep == -1);
+    assert([hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
     [hid.reports[@3] setLength:13];
     assert(![hid refresh:nil]);
     assert(!hid.modeWrites && !hid.levelWrites);

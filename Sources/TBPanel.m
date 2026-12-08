@@ -166,7 +166,7 @@ static NSString *Nits(NSNumber *number) {
     NSStackView *metrics = Stack(@[current, saved], NSUserInterfaceLayoutOrientationHorizontal, NSLayoutAttributeTop, 12);
     metrics.distribution = NSStackViewDistributionFillEqually;
     NSTextField *policy = Note(nativeIdle
-        ? @"保存后，助手在使用触控栏时维持亮度下限。Intel 机型的闲置调暗、息屏和唤醒由 macOS 控制。"
+        ? @"保存后保留高于下限的亮度。Intel 触控栏进入闲置调暗时，助手会尝试恢复正常亮度，随后由系统息屏。"
         : @"保存后由工具控制触控栏亮度。闲置约 50 秒后直接息屏，退出工具时恢复原亮度设置。");
     self.errorLabel = Note(@"");
     self.errorLabel.textColor = NSColor.systemRedColor;

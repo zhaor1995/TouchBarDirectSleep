@@ -10,9 +10,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSInteger currentNits;  // Driver reading, not the slider setpoint.
 @property(nonatomic, readonly) NSInteger savedFloor;   // Zero until the first confirmation.
 @property(nonatomic, readonly) NSInteger dimmingStep;
-@property(nonatomic, readonly) BOOL usesNativeIdle; // Intel HID leaves dimming and sleep to macOS.
+@property(nonatomic, readonly) BOOL usesNativeIdle; // Intel backend leaves the final off transition to macOS.
 @property(nonatomic, readonly) BOOL previewing;
 @property(nonatomic, readonly) BOOL directSleepSuspended; // A forced cutoff failed to wake in this run.
+- (NSDictionary *)intelDiagnostics; // Latest device reports from refresh:, no hardware writes.
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
 - (BOOL)previewNits:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)saveFloor:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;
