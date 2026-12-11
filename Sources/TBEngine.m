@@ -10,6 +10,9 @@
 @interface NSObject (TBHardware)
 - (int)getDFRDisplayID;
 - (void)flushPropertyCache;
+- (NSArray *)copyKeyboardBacklightIDs;
+- (BOOL)isKeyboardBuiltIn:(unsigned long long)keyboard;
+- (double)idleDimTimeForKeyboard:(unsigned long long)keyboard;
 - (BOOL)dimToStep:(long long)step withPeriod:(float)period andCoefficient:(float)coefficient;
 - (long long)getDimmingStep;
 - (BOOL)dimToStep:(long long)step withPeriod:(float)period;
@@ -70,7 +73,11 @@ static io_registry_entry_t findBacklight(void) {
     BOOL _previewing, _switchedOff, _protectionActive, _directSleepSuspended;
     double _previousIdle, _nextHealthCheck;
     unsigned int _lowReadings, _wakeAttempts;
-    double _nextWakeAttempt;
+    double _nextWakeAttempt, _nextOffAttempt, _nextDimRepair;
+    NSUInteger _offAttempts, _litRepairAttempts;
+    BOOL _sawLitAfterSuspension, _sawNativeOff;
+    id _keyboardBrightness;
+    double _idleCutoff, _nextKeyboardCheck, _watchDimUntil;
     // A verified firmware curve can follow ambient light without switching to a fixed setpoint.
     BOOL _intelCurveAvailable, _triedIntelAutoForClamp;
     NSInteger _intelCurveFloor;
@@ -450,6 +457,10 @@ static io_registry_entry_t findBacklight(void) {
     }
     return @{@"automatic":automatic,@"level":brightness[@"Brightness"],@"minimum":minimum};
 }
+- (NSInteger)readDimmingStep {
+    if ([_dimming respondsToSelector:@selector(flushPropertyCache)]) [_dimming flushPropertyCache];
+    return [_dimming getDimmingStep];
+}
 - (BOOL)refresh:(NSError **)error {
     if (![self connect:error]) return NO;
     if (_intel) {
@@ -465,10 +476,10 @@ static io_registry_entry_t findBacklight(void) {
     NSNumber *actualPower=[power isKindOfClass:NSDictionary.class] ? power[@"CurrentPowerState"] : nil;
     _panelPowerState=[actualPower isKindOfClass:NSNumber.class] ? actualPower.integerValue : -1;
     _currentNits=reading.integerValue;
-    _dimmingStep=[_dimming getDimmingStep];
+    _dimmingStep=[self readDimmingStep];
     // After TouchBarServer restarts the logical step may be zero while
     // backlight-dfr is already reporting a valid powered-on or off state.
-    return _dimmingStep==1 || _dimmingStep==2 || _dimmingStep==4 ||
+    return _dimmingStep==1 || _dimmingStep==2 || _dimmingStep==3 || _dimmingStep==4 ||
            (_dimmingStep==0 && _panelPowerState>=0) || fail(error,@"触控栏暂未就绪，请稍后重试。");
 }
 - (BOOL)checkCompatibility:(NSError **)error {
@@ -830,7 +841,7 @@ static io_registry_entry_t findBacklight(void) {
 }
 - (BOOL)needsWake {
     if (_intel) return _dimmingStep!=1;
-    if (_dimmingStep==2 || _dimmingStep==4) return YES;
+    if (_dimmingStep>=2 && _dimmingStep<=4) return YES;
     return _panelPowerState==0;
 }
 - (double)idleSeconds {
@@ -840,6 +851,7 @@ static io_registry_entry_t findBacklight(void) {
 
 - (BOOL)canWakePanel {
     if (CGDisplayIsAsleep(CGMainDisplayID())) return NO;
+    if (!_intel && ![self intelSessionAllowsCorrection]) return NO;
     io_service_t root=IOServiceGetMatchingService(kIOMasterPortDefault,IOServiceMatching("IOPMrootDomain"));
     if (!root) return NO;
     NSNumber *closed=CFBridgingRelease(IORegistryEntryCreateCFProperty(root,CFSTR("AppleClamshellState"),NULL,0));
@@ -856,7 +868,11 @@ static io_registry_entry_t findBacklight(void) {
     if (_intel) return [self requireIntelActive:error];
     if (now<_nextWakeAttempt || ![self canWakePanel]) return YES;
     if (_wakeAttempts>=3) {
-        if (_switchedOff && _panelPowerState==0) _directSleepSuspended=YES;
+        if (_switchedOff && _panelPowerState==0 && !_directSleepSuspended) {
+            _directSleepSuspended=YES;
+            _sawLitAfterSuspension=NO;
+            _sawNativeOff=NO;
+        }
         return fail(error,@"触控栏仍未唤醒。请让 Mac 显示器睡眠，再按键唤醒。");
     }
     _nextWakeAttempt=now+(0.5*(1U<<_wakeAttempts));
@@ -905,25 +921,97 @@ static io_registry_entry_t findBacklight(void) {
     return YES;
 }
 
+// TouchBarServer takes the dim timeout from the built-in keyboard. The
+// framework can be missing on older systems; the live panel guard still runs.
+- (double)nativeIdleDimSeconds {
+    Class cls=NSClassFromString(@"KeyboardBrightnessClient");
+    if (!methodMatches(cls,@selector(copyKeyboardBacklightIDs),"@16@0:8") ||
+        !methodMatches(cls,@selector(isKeyboardBuiltIn:),"B24@0:8Q16") ||
+        !methodMatches(cls,@selector(idleDimTimeForKeyboard:),"d24@0:8Q16")) return 60;
+    if (!_keyboardBrightness) _keyboardBrightness=[cls new];
+    for (NSNumber *kid in [_keyboardBrightness copyKeyboardBacklightIDs]) {
+        if (![kid isKindOfClass:NSNumber.class] || ![_keyboardBrightness isKeyboardBuiltIn:kid.unsignedLongLongValue]) continue;
+        double seconds=[_keyboardBrightness idleDimTimeForKeyboard:kid.unsignedLongLongValue];
+        if (isfinite(seconds) && seconds>=1.0 && seconds<=60) return seconds;
+    }
+    return 60;
+}
+
+- (BOOL)restoreLitBrightnessAt:(double)now error:(NSError **)error {
+    if (now<_nextDimRepair) return YES;
+    if (![self refresh:error]) return NO;
+    if (_panelPowerState<=0 || _dimmingStep==4 || _currentNits>=self.savedFloor || ![self canWakePanel]) return YES;
+    // An acknowledged command can leave the physical output unchanged. Wait
+    // for a fresh powered reading before escalating from the same dim step
+    // to the normal step. Back off if neither operation restores luminance.
+    NSUInteger attempt=_litRepairAttempts;
+    _litRepairAttempts=MIN(attempt+1,4U);
+    _nextDimRepair=now+0.4*(1U<<attempt);
+    _nextHealthCheck=0;
+    if (!attempt && methodMatches([_dimming class],@selector(dimToStep:withPeriod:andCoefficient:),"B32@0:8q16f24f28") &&
+        [_dimming dimToStep:MAX(1,_dimmingStep) withPeriod:0.0f andCoefficient:1.0f]) return YES;
+    if (![self refresh:error]) return NO;
+    if (_panelPowerState<=0 || _dimmingStep==4 || _currentNits>=self.savedFloor || ![self canWakePanel]) return YES;
+    if (![_dimming dimToStep:1 withPeriod:0.0f]) return fail(error,@"系统暂未接受亮屏调光保护请求。");
+    return attempt<2 || fail(error,@"触控栏驱动读数仍低于下限，助手会自动重试。");
+}
+
 - (BOOL)handleDirectSleepAt:(double)now error:(NSError **)error {
     double idle=[self idleSeconds];
     BOOL newInput=_previousIdle>=0 && idle<_previousIdle;
     BOOL freshInput=idle<1.5 || (_previousIdle<0 && idle<5) || newInput;
-    if (newInput && _previousIdle>=3 && _wakeAttempts>=3 && now>=_nextWakeAttempt+15) {
-        // A separate interaction can start another bounded attempt after a hardware stall.
+    if (newInput && _previousIdle>=3 && _wakeAttempts>=3 && now>=_nextWakeAttempt+15)
         _wakeAttempts=0;
-    }
     _previousIdle=idle;
-    if (idle>=50 || (_dimmingStep==2 && !freshInput && (!_wakeAttempts || idle>=8))) {
-        _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
-        BOOL activeOrDimming=(_panelPowerState!=0 || _dimmingStep==2);
-        if (!_directSleepSuspended && activeOrDimming && _dimmingStep!=4 && [self canWakePanel]) {
-            if (![_dimming dimToStep:4 withPeriod:0.0f]) return fail(error,@"触控栏直接息屏失败。");
-            _switchedOff=YES;
+    if (now>=_nextKeyboardCheck || !_idleCutoff) {
+        // Leave time for the zero-period cutoff before the native fade begins.
+        double dim=[self nativeIdleDimSeconds];
+        _idleCutoff=MIN(50.0,dim-MIN(1.0,dim/2.0));
+        _nextKeyboardCheck=now+5.0;
+    }
+
+    BOOL dimming=(_dimmingStep==2 || _dimmingStep==3);
+    BOOL underFloor=_panelPowerState>0 && _currentNits<self.savedFloor && !_previewing;
+    BOOL low=underFloor && (dimming || _currentNits+2<self.savedFloor);
+    if (!underFloor) { _litRepairAttempts=0; _nextDimRepair=0; }
+    if (_directSleepSuspended) {
+        // A complete native sleep and physical wake permits another direct
+        // cutoff. A stale logical awake step alone must never rearm it.
+        if (_panelPowerState>0 && _dimmingStep<=1) {
+            if (_sawNativeOff) {
+                _directSleepSuspended=NO;
+                _offAttempts=0;
+                _sawNativeOff=NO;
+            }
+            _sawLitAfterSuspension=YES;
+        } else if (_sawLitAfterSuspension && _panelPowerState==0 && _dimmingStep==4) {
+            _sawNativeOff=YES;
         }
+    }
+    if (newInput) { _offAttempts=0; _nextOffAttempt=0; }
+    BOOL cutoff=idle>=_idleCutoff || (!freshInput && (dimming || low) && (!_wakeAttempts || idle>=8));
+    if (cutoff) {
+        _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
+        if (_panelPowerState==0) { _offAttempts=0; return YES; }
+        if (_panelPowerState<0) return YES;
+        if (_directSleepSuspended)
+            return !underFloor || [self restoreLitBrightnessAt:now error:error];
+        if (now<_nextOffAttempt || (_dimmingStep==4 && !low)) return YES;
+        if (![self refresh:error]) return NO;
+        if (_panelPowerState<=0 || ![self canWakePanel]) return YES;
+        if (_offAttempts>=3) {
+            _directSleepSuspended=YES;
+            _sawLitAfterSuspension=NO; _sawNativeOff=NO;
+            return !underFloor || [self restoreLitBrightnessAt:now error:error];
+        }
+        _nextOffAttempt=now+(0.5*(1U<<_offAttempts++));
+        _nextHealthCheck=0;
+        if (![_dimming dimToStep:4 withPeriod:0.0f]) return fail(error,@"触控栏直接息屏失败。");
+        _switchedOff=YES;
     } else if (![self needsWake]) {
         if (_panelPowerState>0) {
             _wakeAttempts=0; _nextWakeAttempt=0; _switchedOff=NO;
+            if (low && _protectionActive) return [self restoreLitBrightnessAt:now error:error];
         }
     } else if (freshInput || (_wakeAttempts && idle<8)) {
         if (![self requestWakeAt:now error:error]) return NO;
@@ -947,11 +1035,20 @@ static io_registry_entry_t findBacklight(void) {
 }
 
 - (BOOL)pollAt:(double)now health:(BOOL)health error:(NSError **)error {
-    if (health || !_display) {
+    NSInteger previousStep=_dimmingStep;
+    BOOL refreshed=health || !_display;
+    if (refreshed) {
         if (![self refresh:error]) { _protectionActive=NO; return NO; }
         if (!_intel) _nextHealthCheck=now+1.0;
     } else {
-        _dimmingStep=[_dimming getDimmingStep];
+        _dimmingStep=[self readDimmingStep];
+    }
+    // The native dim step can change before CurrentNits starts its fade.
+    // While using native sleep, observe that transition at the main timer's
+    // cadence, including the tick on which the logical step first changes.
+    if (!_intel && _directSleepSuspended && self.savedFloor && (_dimmingStep==2 || _dimmingStep==3)) {
+        if (_dimmingStep!=previousStep) _watchDimUntil=now+1.0;
+        if (!refreshed && now<_watchDimUntil && ![self refresh:error]) return NO;
     }
     if (_intel) {
         if (![self canWakePanel] || ![self intelSessionAllowsCorrection]) {
@@ -972,7 +1069,11 @@ static io_registry_entry_t findBacklight(void) {
             return [self protectIntelFloorAt:now error:error];
         }
         if (_dimmingStep!=1) return YES;
-    } else if (![self handleDirectSleepAt:now error:error]) return NO;
+    } else {
+        if (![self handleDirectSleepAt:now error:error]) return NO;
+        if (_panelPowerState<=0 || _dimmingStep==4) return YES;
+        if ((health || !_protectionActive || _beforePreview) && ![self canWakePanel]) return YES;
+    }
     if (!_previewing && _beforePreview && ![self cancelPreview:error]) return NO;
     if (!_previewing && self.savedFloor && (!_protectionActive || health)) {
         if (![self rememberOriginal:error]) return NO;

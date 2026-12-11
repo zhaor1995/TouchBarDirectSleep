@@ -153,8 +153,7 @@ static int stopOwner(void) {
 - (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     self.recoveryItem.hidden = self.engine.usesNativeIdle;
-    if (self.engine.directSleepSuspended) self.status.title = @"直接息屏已暂停 · 亮度下限已保留";
-    else if (self.lastError) self.status.title = self.engine.savedFloor ?
+    if (self.lastError) self.status.title = self.engine.savedFloor ?
         [NSString stringWithFormat:@"下限 %ld 尼特 · 尚未确认生效", (long)self.engine.savedFloor] : @"Touch Bar 暂时不可用";
     else if (self.engine.usesNativeIdle) {
         NSString *condition = [self.engine intelDiagnostics][@"floorStatus"];
@@ -167,7 +166,15 @@ static int stopOwner(void) {
             else if ([condition isEqual:@"preview"]) state = @"正在预览";
             self.status.title = [NSString stringWithFormat:@"下限 %ld 尼特 · %@", (long)self.engine.savedFloor, state];
         }
-    } else if (self.engine.savedFloor) self.status.title = [NSString stringWithFormat:@"已保护 · 最低 %ld 尼特", (long)self.engine.savedFloor];
+    } else if (self.engine.savedFloor) {
+        NSString *condition = @"等待读数";
+        if (self.engine.previewing) condition = @"正在预览";
+        else if (self.engine.panelPowerState == 0) condition = @"已息屏";
+        else if (self.engine.panelPowerState > 0) condition = self.engine.currentNits < self.engine.savedFloor
+            ? @"面板低于下限" : @"亮度已达标";
+        self.status.title = [NSString stringWithFormat:@"下限 %ld 尼特 · %@%@", (long)self.engine.savedFloor, condition,
+                             self.engine.directSleepSuspended ? @" · 系统息屏" : @""];
+    } else if (self.engine.directSleepSuspended) self.status.title = @"由系统息屏 · 尚未校准亮度";
     else self.status.title = @"直接息屏已启用 · 尚未校准亮度";
 }
 - (void)recoverPanel:(id)sender {

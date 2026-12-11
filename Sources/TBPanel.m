@@ -176,7 +176,7 @@ static NSString *Nits(NSNumber *number) {
     metrics.distribution = NSStackViewDistributionFillEqually;
     NSTextField *policy = Note(nativeIdle
         ? @"保存后，助手按设备亮度和系统调暗系数守住下限。高于下限可以继续调暗，息屏和唤醒由 macOS 控制。"
-        : @"保存后由工具控制触控栏亮度。闲置约 50 秒后直接息屏，退出工具时恢复原亮度设置。");
+        : @"保存后由工具控制触控栏亮度。在系统闲置调暗前直接息屏（最长约 50 秒），退出工具时恢复原亮度设置。");
     self.errorLabel = Note(@"");
     self.errorLabel.textColor = NSColor.systemRedColor;
     self.errorLabel.hidden = YES;
