@@ -10,15 +10,20 @@
 @property double factor;
 @property NSUInteger offRequests, coefficientRequests, normalRequests;
 @property BOOL ignoreOff, ignoreCoefficient, ignoreNormal;
+@property BOOL supportsBlackHold, rejectOff;
 @end
 
 @implementation FakePanel
 - (long long)getDimmingStep { return self.step; }
 - (BOOL)dimToStep:(long long)step withPeriod:(float)period andCoefficient:(float)factor {
     assert(period == 0 && factor >= 0 && factor <= 1);
-    if (self.power <= 0) return NO;
     self.coefficientRequests++;
+    if (self.power <= 0) {
+        if (!self.supportsBlackHold || self.power < 0) return NO;
+        assert((step == 1 || step == 2) && factor == 1);
+    }
     if (self.ignoreCoefficient) return YES;
+    self.power = 1;
     self.step = step;
     self.factor = factor;
     self.nits = lround(self.baseNits * factor);
@@ -28,6 +33,7 @@
     assert(period == 0.0f);
     if (step == 4) {
         self.offRequests++;
+        if (self.rejectOff) return NO;
         if (self.ignoreOff) return YES;
         self.power = 0;
         self.nits = 12;
@@ -46,7 +52,7 @@
 @interface TestEngine : TBEngine
 @property (nonatomic, strong) FakePanel *panelStub;
 @property (nonatomic) double clock, idle, level, limit, highestCommand;
-@property (nonatomic) BOOL wakeAllowed, respondsToWake;
+@property (nonatomic) BOOL wakeAllowed, respondsToWake, rendererBlank;
 @property (nonatomic) NSUInteger wakeRequests;
 @property (nonatomic) double previousWakeTime, nativeIdleDimSeconds;
 @end
@@ -57,6 +63,8 @@
 - (double)uptime { return self.clock; }
 - (double)idleSeconds { return self.idle; }
 - (BOOL)canWakePanel { return self.wakeAllowed; }
+- (BOOL)blackHoldSupported { return self.panelStub.supportsBlackHold; }
+- (BOOL)rendererIdle { return self.rendererBlank; }
 
 - (BOOL)wakePanel:(NSError **)error {
     (void)error;
@@ -343,6 +351,171 @@ static void testPoweredLowDuringPreviewOrUnavailable(NSString *directory) {
     assert(engine.wakeRequests == 0 && engine.panelStub.offRequests == 0);
 }
 
+static TestEngine *blackHoldPanel(NSString *directory) {
+    TestEngine *engine = protectedPanel(directory);
+    engine.panelStub.supportsBlackHold = YES;
+    assert(!engine.blackHoldEnabled);
+    assert([engine setBlackHoldEnabled:YES error:nil] && engine.blackHoldEnabled);
+    runFor(engine, 1);
+    return engine;
+}
+
+static void nativeOff(TestEngine *engine) {
+    engine.idle = 76;
+    engine.rendererBlank = YES;
+    engine.panelStub.step = 4;
+    engine.panelStub.power = 0;
+    engine.panelStub.nits = 12;
+}
+
+static void testBlackHoldCycle(NSString *directory) {
+    TestEngine *engine = blackHoldPanel(directory);
+    FakePanel *panel = engine.panelStub;
+    double level = engine.level;
+    engine.idle = 50;
+    runFor(engine, 10);
+    assert(engine.watchingIdleTransition);
+    assert(panel.power == 1 && panel.offRequests == 0);
+    for (long long step = 2; step <= 3; ++step) {
+        panel.step = step;
+        panel.factor = 0.15;
+        panel.nits = 27;
+        runFor(engine, 3);
+        assert(panel.power == 1 && panel.factor == 1 && panel.nits >= 180);
+    }
+
+    // The renderer has stopped drawing icons. Later the physical drive
+    // also powers down. The app should fix this only once per transition.
+    nativeOff(engine);
+    runFor(engine, 4);
+    assert(!engine.watchingIdleTransition);
+    assert(panel.power == 1 && (panel.step == 1 || panel.step == 2));
+    assert(panel.nits >= 180 && panel.factor == 1 && panel.offRequests == 0);
+    NSUInteger writes = panel.coefficientRequests + panel.normalRequests;
+    runFor(engine, 30 * 60);
+    assert(panel.coefficientRequests + panel.normalRequests == writes);
+    assert(panel.offRequests == 0 && panel.power == 1 && panel.nits >= 180);
+    assert(engine.wakeRequests == 0 && engine.highestCommand == level);
+
+    engine.rendererBlank = NO;
+    engine.idle = 0.05;
+    runFor(engine, 2);
+    assert(panel.step <= 1 && panel.power == 1 && panel.nits >= 180);
+    assert(engine.savedFloor == 180 && engine.level == level);
+    assert([engine setBlackHoldEnabled:NO error:nil] && !engine.blackHoldEnabled);
+    engine.idle = 50;
+    runFor(engine, 2);
+    assert(panel.step == 4 && panel.power == 0 && panel.offRequests == 1);
+}
+
+static void testBlackHoldGuards(NSString *directory) {
+    TestEngine *engine = fixture(directory);
+    assert(![engine setBlackHoldEnabled:YES error:nil] && !engine.blackHoldEnabled);
+    engine.panelStub.supportsBlackHold = YES;
+    [engine setValue:@{} forKey:@"state"];
+    assert(![engine setBlackHoldEnabled:YES error:nil] && !engine.blackHoldEnabled);
+
+    engine = blackHoldPanel(directory);
+    assert([engine previewNits:27 error:nil]);
+    assert(![engine setBlackHoldEnabled:NO error:nil] && engine.blackHoldEnabled);
+    assert([engine cancelPreview:nil]);
+    nativeOff(engine);
+    engine.rendererBlank = NO; // A step 4 report alone cannot confirm a black frame.
+    runFor(engine, 5);
+    assert(engine.panelStub.power == 0 && engine.panelStub.coefficientRequests == 0);
+    engine.wakeAllowed = NO; // Locked session, closed lid or sleeping main display.
+    engine.rendererBlank = YES;
+    runFor(engine, 10);
+    assert(engine.panelStub.power == 0 && engine.panelStub.coefficientRequests == 0);
+    engine.panelStub.power = -1; // Power telemetry is missing.
+    engine.wakeAllowed = YES;
+    runFor(engine, 10);
+    assert(engine.panelStub.coefficientRequests == 0);
+    assert(engine.wakeRequests == 0 && engine.panelStub.offRequests == 0);
+}
+
+static void testBlackHoldRelease(NSString *directory) {
+    for (NSNumber *quit in @[@NO, @YES]) {
+        TestEngine *engine = blackHoldPanel(directory);
+        nativeOff(engine);
+        runFor(engine, 2);
+        assert(engine.panelStub.step == 2 && engine.panelStub.power == 1);
+        if (quit.boolValue) assert([engine restore:nil]);
+        else assert([engine setBlackHoldEnabled:NO error:nil]);
+        assert(engine.panelStub.step == 4 && engine.panelStub.power == 0);
+        assert(engine.panelStub.offRequests == 1 && engine.wakeRequests == 0);
+
+        // Quitting releases the hold without losing the user's preference.
+        TestEngine *restarted = [[TestEngine alloc] initWithStateDirectory:directory];
+        restarted.panelStub = [FakePanel new];
+        restarted.panelStub.supportsBlackHold = YES;
+        assert(restarted.savedFloor == 180 && restarted.blackHoldEnabled == quit.boolValue);
+    }
+
+    TestEngine *engine = blackHoldPanel(directory);
+    nativeOff(engine);
+    runFor(engine, 2);
+    engine.rendererBlank = NO; // macOS resumed rendering before our next poll.
+    assert([engine restore:nil]);
+    assert(engine.panelStub.power == 1 && engine.panelStub.offRequests == 0);
+
+    engine = blackHoldPanel(directory);
+    nativeOff(engine);
+    runFor(engine, 2);
+    engine.panelStub.rejectOff = YES;
+    NSError *error = nil;
+    assert(![engine restore:&error] && error);
+    assert(engine.panelStub.offRequests == 1 && engine.panelStub.nits == 90);
+    assert(engine.savedFloor == 180);
+}
+
+static void testBlackHoldBoundaries(NSString *directory) {
+    TestEngine *engine = blackHoldPanel(directory);
+    nativeOff(engine);
+    runFor(engine, 2);
+    assert(engine.panelStub.step == 2 && engine.panelStub.coefficientRequests == 1);
+    engine.wakeAllowed = NO;
+    runFor(engine, 3);
+    engine.panelStub.step = 0; // A restarted service, with no new input.
+    engine.panelStub.power = 0;
+    engine.panelStub.nits = 12;
+    engine.wakeAllowed = YES;
+    runFor(engine, 5);
+    assert(engine.panelStub.coefficientRequests == 1 && engine.wakeRequests == 0);
+    engine.rendererBlank = NO;
+    engine.respondsToWake = NO;
+    engine.idle = 0.01; // A single user input is enough to allow all three wake retries.
+    runFor(engine, 7);
+    assert(engine.wakeRequests == 3 && engine.panelStub.power == 0);
+}
+
+static void testBlackHoldIgnored(NSString *directory) {
+    TestEngine *engine = blackHoldPanel(directory);
+    double level = engine.level;
+    nativeOff(engine);
+    engine.panelStub.ignoreCoefficient = YES;
+    engine.panelStub.ignoreNormal = YES;
+    engine.respondsToWake = NO;
+    runFor(engine, 60);
+    // Acknowledgement without a change in readback must not result in a
+    // write on every tick or increase the underlying brightness setpoint.
+    assert(engine.panelStub.coefficientRequests == 3 && engine.wakeRequests == 0);
+    assert(engine.panelStub.power == 0 && engine.panelStub.offRequests == 0);
+    assert(engine.highestCommand == level && engine.savedFloor == 180);
+
+    engine.panelStub.ignoreCoefficient = engine.panelStub.ignoreNormal = NO;
+    runFor(engine, 30);
+    assert(engine.panelStub.coefficientRequests == 3 && engine.panelStub.power == 0);
+    engine.respondsToWake = YES;
+    engine.rendererBlank = NO;
+    engine.idle = 0.05;
+    runFor(engine, 2);
+    assert(engine.panelStub.power == 1 && engine.panelStub.nits >= 180);
+    nativeOff(engine);
+    runFor(engine, 4);
+    assert(engine.panelStub.coefficientRequests == 4 && engine.panelStub.power == 1);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     assert(argc == 2);
     NSString *directory = @(argv[1]);
@@ -359,6 +532,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     testFailedCutoffFallsBack(directory, YES, NO);
     testFailedCutoffFallsBack(directory, YES, YES);
     testNoUnwantedRecovery(directory);
+    testBlackHoldCycle(directory);
+    testBlackHoldGuards(directory);
+    testBlackHoldRelease(directory);
+    testBlackHoldBoundaries(directory);
+    testBlackHoldIgnored(directory);
     puts("Touch Bar sleep and wake regressions passed.");
     return 0;
 } }

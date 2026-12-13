@@ -13,6 +13,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL usesNativeIdle; // Intel backend leaves the final off transition to macOS.
 @property(nonatomic, readonly) BOOL previewing;
 @property(nonatomic, readonly) BOOL directSleepSuspended; // A forced cutoff failed to wake in this run.
+@property(nonatomic, readonly) BOOL blackHoldSupported;
+@property(nonatomic, readonly) BOOL blackHoldEnabled;
+@property(nonatomic, readonly) BOOL rendererIdle; // DFR status, not a measurement of light output.
+@property(nonatomic, readonly) BOOL watchingIdleTransition;
+- (BOOL)setBlackHoldEnabled:(BOOL)enabled error:(NSError *_Nullable *_Nullable)error;
+- (void)clearBlackHold; // Drop stale ownership at sleep/session boundaries, without hardware I/O.
 - (NSDictionary *)intelDiagnostics; // Latest device reports from refresh:, no hardware writes.
 - (BOOL)checkCompatibility:(NSError *_Nullable *_Nullable)error; // Read-only installer probe.
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;

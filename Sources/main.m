@@ -53,11 +53,12 @@ static int stopOwner(void) {
     return 1;
 }
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation>
 @property(nonatomic, strong) TBEngine *engine;
 @property(nonatomic, strong) TBPanel *panel;
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic, strong) NSMenuItem *status, *recoveryItem;
+@property(nonatomic, strong) NSMenuItem *blackHoldItem, *blackHoldNote;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) dispatch_source_t terminateSignal;
 @property(nonatomic, copy) NSString *lastError;
@@ -79,6 +80,10 @@ static int stopOwner(void) {
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *calibrate = [menu addItemWithTitle:@"校准亮度…" action:@selector(openPanel:) keyEquivalent:@""];
     calibrate.target = self;
+    self.blackHoldItem = [menu addItemWithTitle:@"息屏防闪" action:@selector(toggleBlackHold:) keyEquivalent:@""];
+    self.blackHoldItem.target = self;
+    self.blackHoldItem.toolTip = @"仅在开盖、主屏亮起且未锁屏时，尝试在触控栏变黑后保持面板通电。关闭可省电。";
+    self.blackHoldNote = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
     self.recoveryItem = [menu addItemWithTitle:@"恢复黑屏的触控栏…" action:@selector(recoverPanel:) keyEquivalent:@""];
     self.recoveryItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
@@ -116,11 +121,21 @@ static int stopOwner(void) {
     dispatch_source_set_event_handler(self.terminateSignal, ^{ [NSApp terminate:nil]; });
     dispatch_resume(self.terminateSignal);
 
-    self.timer = [NSTimer timerWithTimeInterval:0.20 repeats:YES block:^(NSTimer *timer) { (void)timer; [weakSelf tick]; }];
-    self.timer.tolerance = 0.015;
-    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
     [self tick];
     if (!self.agent) [self openPanel:nil];
+}
+
+- (void)updateTimerForTransition:(BOOL)transition {
+    NSTimeInterval interval = transition ? 0.02 : 0.20;
+    if (self.timer && self.timer.timeInterval == interval) return;
+    [self.timer invalidate];
+    __weak AppDelegate *weakSelf = self;
+    self.timer = [NSTimer timerWithTimeInterval:interval repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [weakSelf tick];
+    }];
+    self.timer.tolerance = interval * 0.075;
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
 }
 
 - (void)report:(NSError *)error {
@@ -135,7 +150,7 @@ static int stopOwner(void) {
         NSNumber *milliNits = [self.engine intelDiagnostics][@"estimatedMilliNits"];
         return milliNits ? @(milliNits.doubleValue / 1000.0) : nil;
     }
-    if (self.engine.panelPowerState == 0 ||
+    if (self.engine.panelPowerState == 0 || (self.engine.blackHoldEnabled && self.engine.rendererIdle) ||
         (self.engine.panelPowerState < 0 && self.engine.dimmingStep == 4)) return nil;
     return @(self.engine.currentNits);
 }
@@ -143,16 +158,44 @@ static int stopOwner(void) {
     if (self.displaySleeping) return;
     NSError *error = nil;
     BOOL ok = [self.engine tick:&error];
+    [self updateTimerForTransition:ok && self.engine.watchingIdleTransition];
     if (self.panel.visible) [self.panel updateCurrent:(ok || self.engine.usesNativeIdle) ? [self currentReading] : nil];
     if (!ok) { [self report:error]; return; }
     if (self.lastError && self.panel.visible) [self.panel showError:@""];
     self.lastError = nil;
 }
-- (void)sleep:(NSNotification *)note { self.displaySleeping = YES; }
+- (void)sleep:(NSNotification *)note {
+    self.displaySleeping = YES;
+    [self.timer invalidate];
+    self.timer = nil;
+    [self.engine clearBlackHold];
+}
 - (void)wake:(NSNotification *)note { self.displaySleeping = NO; [self tick]; }
 - (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item != self.blackHoldItem) return YES;
+    return self.engine.blackHoldSupported && !self.engine.previewing && self.engine.savedFloor > 0;
+}
+- (void)toggleBlackHold:(id)sender {
+    if (![self validateMenuItem:self.blackHoldItem]) return;
+    NSError *error = nil;
+    if (![self.engine setBlackHoldEnabled:!self.engine.blackHoldEnabled error:&error]) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"未能更改息屏防闪设置";
+        alert.informativeText = error.localizedDescription ?: @"请确认触控栏可用后重试。";
+        [alert runModal];
+        return;
+    }
+    [self.panel updateBlackHoldEnabled:self.engine.blackHoldEnabled supported:self.engine.blackHoldSupported];
+}
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     self.recoveryItem.hidden = self.engine.usesNativeIdle;
+    self.blackHoldItem.hidden = self.blackHoldNote.hidden = !self.engine.blackHoldSupported;
+    self.blackHoldItem.state = self.engine.blackHoldEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    if (self.engine.previewing) self.blackHoldNote.title = @"结束预览后可更改息屏防闪";
+    else if (!self.engine.savedFloor) self.blackHoldNote.title = @"请先在“校准亮度”中保存下限";
+    else self.blackHoldNote.title = self.engine.blackHoldEnabled
+        ? @"关闭可省电，恢复直接息屏" : @"息屏后仍闪白时可开启，可能增加耗电";
     if (self.lastError) self.status.title = self.engine.savedFloor ?
         [NSString stringWithFormat:@"下限 %ld 尼特 · 尚未确认生效", (long)self.engine.savedFloor] : @"Touch Bar 暂时不可用";
     else if (self.engine.usesNativeIdle) {
@@ -170,6 +213,7 @@ static int stopOwner(void) {
         NSString *condition = @"等待读数";
         if (self.engine.previewing) condition = @"正在预览";
         else if (self.engine.panelPowerState == 0) condition = @"已息屏";
+        else if (self.engine.blackHoldEnabled && self.engine.rendererIdle) condition = @"图标已隐藏";
         else if (self.engine.panelPowerState > 0) condition = self.engine.currentNits < self.engine.savedFloor
             ? @"面板低于下限" : @"亮度已达标";
         self.status.title = [NSString stringWithFormat:@"下限 %ld 尼特 · %@%@", (long)self.engine.savedFloor, condition,
@@ -216,6 +260,8 @@ static int stopOwner(void) {
     NSNumber *reading = [self currentReading];
     BOOL awake = reading != nil;
     NSInteger proposed = saved > 0 ? saved : (awake ? reading.integerValue : self.engine.maximumNits / 2);
+    if (!self.engine.usesNativeIdle)
+        [self.panel updateBlackHoldEnabled:self.engine.blackHoldEnabled supported:self.engine.blackHoldSupported];
     [self.panel showWithMinimum:self.engine.minimumNits maximum:self.engine.maximumNits candidate:proposed
                      savedFloor:saved ? @(saved) : nil current:reading nativeIdle:self.engine.usesNativeIdle];
     if (self.lastError) [self.panel showError:self.lastError];
@@ -246,11 +292,13 @@ int main(int argc, char **argv) {
                 if (ready) {
                     [values addEntriesFromDictionary:@{
                         @"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
-                        @"idlePolicy":engine.usesNativeIdle ? @"guard-dim-native-off" : @"direct",
+                        @"idlePolicy":engine.usesNativeIdle ? @"guard-dim-native-off" :
+                            (engine.blackHoldEnabled ? @"blackHold" : @"direct"),
                         @"floor":@(engine.savedFloor), @"step":@(engine.dimmingStep),
                         @"current":@(engine.currentNits), @"panelPower":@(engine.panelPowerState),
                         @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)}];
                     [values addEntriesFromDictionary:[engine intelDiagnostics]];
+                    if (engine.blackHoldSupported) values[@"rendererIdle"]=@(engine.rendererIdle);
                 } else if (!trace) { printError(readError); return 1; }
                 else values[@"error"]=readError.localizedDescription ?: @"设备读数暂不可用";
                 if (trace) values[@"elapsedSeconds"]=@(NSProcessInfo.processInfo.systemUptime-start);

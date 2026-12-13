@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
                 current:(nullable NSNumber *)current
              nativeIdle:(BOOL)nativeIdle;
 - (void)updateCurrent:(nullable NSNumber *)current;
+- (void)updateBlackHoldEnabled:(BOOL)enabled supported:(BOOL)supported;
 - (void)showError:(NSString *)message;
 - (void)close;
 @property (nonatomic, readonly) BOOL visible;

@@ -41,6 +41,16 @@ static BOOL methodMatches(Class cls, SEL selector, const char *signature) {
     if (signature[0]=='B' && actual[0]==@encode(BOOL)[0]) return strcmp(actual+1,signature+1)==0;
     return strcmp(actual,signature)==0;
 }
+typedef unsigned int (*DFRStatusReader)(void);
+static DFRStatusReader statusReader(void) {
+    static DFRStatusReader reader;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        void *framework=dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation",RTLD_LAZY);
+        if (framework) reader=(DFRStatusReader)dlsym(framework,"DFRGetStatus");
+    });
+    return reader;
+}
 static io_registry_entry_t findBacklight(void) {
     io_iterator_t iter = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMasterPortDefault, IOServiceMatching("AppleARMBacklight"), &iter) != KERN_SUCCESS)
@@ -76,8 +86,12 @@ static io_registry_entry_t findBacklight(void) {
     double _nextWakeAttempt, _nextOffAttempt, _nextDimRepair;
     NSUInteger _offAttempts, _litRepairAttempts;
     BOOL _sawLitAfterSuspension, _sawNativeOff;
+    NSInteger _heldStep;
+    BOOL _holdConfirmed;
+    NSUInteger _holdAttempts;
+    double _nextHoldAttempt;
     id _keyboardBrightness;
-    double _idleCutoff, _nextKeyboardCheck, _watchDimUntil;
+    double _idleCutoff, _nativeDimTime, _nextKeyboardCheck, _watchDimUntil;
     // A verified firmware curve can follow ambient light without switching to a fixed setpoint.
     BOOL _intelCurveAvailable, _triedIntelAutoForClamp;
     NSInteger _intelCurveFloor;
@@ -146,6 +160,26 @@ static io_registry_entry_t findBacklight(void) {
 - (NSInteger)dimmingStep { return _dimmingStep; }
 - (BOOL)previewing { return _previewing; }
 - (BOOL)directSleepSuspended { return _directSleepSuspended; }
+- (BOOL)blackHoldSupported {
+    return !_intel && statusReader() &&
+        methodMatches([_dimming class],@selector(dimToStep:withPeriod:andCoefficient:),"B32@0:8q16f24f28");
+}
+- (BOOL)blackHoldEnabled {
+    return !_intel && self.savedFloor>0 && [_state[@"blackHold"] isEqual:@YES] && self.blackHoldSupported;
+}
+- (BOOL)rendererIdle {
+    // Only accept the exact idle status observed on a Touch Bar. Unknown
+    // statuses must never be treated as permission to power up an idle panel.
+    DFRStatusReader readStatus=_intel ? NULL : statusReader();
+    return readStatus && readStatus()==0x5;
+}
+- (BOOL)watchingIdleTransition {
+    // The two native fades last about half a second on M1. Sample faster
+    // around their expected start, never throughout a long idle interval.
+    if (!self.blackHoldEnabled || _previewing || _nativeDimTime<=0) return NO;
+    double delta=_previousIdle-_nativeDimTime;
+    return (delta>=-0.5 && delta<0.8) || (delta>=14.5 && delta<15.8);
+}
 
 - (BOOL)writeState:(NSDictionary *)state error:(NSError **)error {
     if (![NSFileManager.defaultManager createDirectoryAtURL:_stateFile.URLByDeletingLastPathComponent
@@ -409,11 +443,13 @@ static io_registry_entry_t findBacklight(void) {
     NSNumber *type = display > 0 ? [_brightness copyPropertyForKey:@"CBDisplayType" andDisplay:display] : nil;
     if (![type isKindOfClass:NSNumber.class] || type.intValue!=3) {
         // Recreate both service clients on the next attempt after a system wake or service restart.
+        [self clearBlackHold];
         _brightness=nil; _dimming=nil; _display=0;
         _protectionActive=NO;
         return fail(error,@"系统暂时无法识别触控栏显示器。");
     }
     if (_display != display) {
+        [self clearBlackHold];
         _display = display; _protectionActive = NO;
         if (_panel) { IOObjectRelease(_panel); _panel=IO_OBJECT_NULL; }
     }
@@ -862,6 +898,42 @@ static io_registry_entry_t findBacklight(void) {
     return [_dimming dimToStep:1 withPeriod:0.0f] || fail(error,@"系统暂未接受触控栏唤醒请求。");
 }
 
+- (void)clearBlackHold {
+    _heldStep=0;
+    _holdConfirmed=NO;
+    _holdAttempts=0;
+    _nextHoldAttempt=0;
+}
+
+- (BOOL)releaseBlackHold:(NSError **)error {
+    if (_heldStep) {
+        if (![self refresh:error]) return NO;
+        // Release only a dimming step we still own. Do not turn off a bar
+        // macOS has already brought back or one in a different session.
+        if (self.dimmingStep==_heldStep && self.panelPowerState>0 && [self idleSeconds]>=5 &&
+            [self canWakePanel] && self.rendererIdle && ![_dimming dimToStep:4 withPeriod:0.0f])
+            return fail(error,@"未能交还触控栏的息屏控制。");
+    }
+    [self clearBlackHold];
+    return YES;
+}
+
+- (BOOL)setBlackHoldEnabled:(BOOL)enabled error:(NSError **)error {
+    if (_loadError) { if (error) *error=_loadError; return NO; }
+    if (_intel || _previewing) return fail(error,@"当前不能更改息屏防闪设置。");
+    if (enabled) {
+        if (!self.savedFloor) return fail(error,@"请先保存亮度下限。");
+        if (![self refresh:error]) return NO;
+        if (!self.blackHoldSupported) return fail(error,@"当前系统未提供息屏防闪所需的接口。");
+    } else if (![self releaseBlackHold:error]) return NO;
+    NSMutableDictionary *next=[_state mutableCopy];
+    if (enabled) next[@"blackHold"]=@YES;
+    else [next removeObjectForKey:@"blackHold"];
+    if (![self writeState:next error:error]) return NO;
+    _nextHealthCheck=0;
+    return YES;
+}
+
 // A dimming step acknowledgement can precede or disagree with physical power.
 // Retry a missed wake on fresh input, without repeatedly raising brightness.
 - (BOOL)requestWakeAt:(double)now error:(NSError **)error {
@@ -891,9 +963,14 @@ static io_registry_entry_t findBacklight(void) {
 - (BOOL)restore:(NSError **)error {
     _previewing=NO; _protectionActive=NO;
     if (_loadError) { if (error) *error=_loadError; return NO; }
+    // Restoring the user's original brightness must not depend on whether
+    // the driver accepts a final idle step during termination.
+    NSError *holdError=nil;
+    BOOL released=[self releaseBlackHold:&holdError];
+    if (!released && error) *error=holdError;
     if (_intel && ![self releaseIntelCoefficient:error]) return NO;
     NSDictionary *original=_state[@"original"];
-    if (!original) { [self wakeOnRemovalIfNeeded:self.savedFloor>0]; return YES; }
+    if (!original) { [self wakeOnRemovalIfNeeded:self.savedFloor>0]; return released; }
     if (![self connect:error]) return NO;
     if (_intel && ![self syncIntelCurve:0 restore:YES error:error]) return NO;
     // Restore the pre-existing bound before writing the original brightness.
@@ -918,7 +995,7 @@ static io_registry_entry_t findBacklight(void) {
     if (![self writeState:next error:error]) return NO;
     [self wakeOnRemovalIfNeeded:YES];
     _beforePreview=nil;
-    return YES;
+    return released;
 }
 
 // TouchBarServer takes the dim timeout from the built-in keyboard. The
@@ -956,6 +1033,28 @@ static io_registry_entry_t findBacklight(void) {
     return attempt<2 || fail(error,@"触控栏驱动读数仍低于下限，助手会自动重试。");
 }
 
+// Content blanking and the driver's dimming step are independent. Wait for
+// TouchBarServer to blank content; only then move the driver out of step 4.
+// A successful write is provisional until a later driver sample confirms it.
+- (BOOL)maintainBlackHoldAt:(double)now error:(NSError **)error {
+    if (now<_nextHoldAttempt) return YES;
+    if (![self refresh:error]) return NO;
+    if (_panelPowerState<0 || ![self canWakePanel] || [self idleSeconds]<5 || !self.rendererIdle) return YES;
+    if (_panelPowerState>0 && _dimmingStep!=4 && _currentNits>=self.savedFloor) return YES;
+    if (_dimmingStep!=4 && (!_heldStep || _dimmingStep!=_heldStep)) return YES;
+    // Bound all attempts per idle interval, including commands acknowledged
+    // by the service but ignored by the display. Do not cycle power in a loop.
+    if (_holdAttempts>=3) return fail(error,@"未能确认息屏防闪已生效，等待下次使用触控栏。");
+    NSInteger target=_holdAttempts<2 ? 2 : 1;
+    _nextHoldAttempt=now+0.5*(1U<<_holdAttempts++);
+    _nextHealthCheck=0;
+    if (![_dimming dimToStep:target withPeriod:0.0f andCoefficient:1.0f])
+        return fail(error,@"系统未接受息屏防闪请求。");
+    _heldStep=target;
+    _holdConfirmed=NO;
+    return YES;
+}
+
 - (BOOL)handleDirectSleepAt:(double)now error:(NSError **)error {
     double idle=[self idleSeconds];
     BOOL newInput=_previousIdle>=0 && idle<_previousIdle;
@@ -965,8 +1064,8 @@ static io_registry_entry_t findBacklight(void) {
     _previousIdle=idle;
     if (now>=_nextKeyboardCheck || !_idleCutoff) {
         // Leave time for the zero-period cutoff before the native fade begins.
-        double dim=[self nativeIdleDimSeconds];
-        _idleCutoff=MIN(50.0,dim-MIN(1.0,dim/2.0));
+        _nativeDimTime=[self nativeIdleDimSeconds];
+        _idleCutoff=MIN(50.0,_nativeDimTime-MIN(1.0,_nativeDimTime/2.0));
         _nextKeyboardCheck=now+5.0;
     }
 
@@ -974,6 +1073,30 @@ static io_registry_entry_t findBacklight(void) {
     BOOL underFloor=_panelPowerState>0 && _currentNits<self.savedFloor && !_previewing;
     BOOL low=underFloor && (dimming || _currentNits+2<self.savedFloor);
     if (!underFloor) { _litRepairAttempts=0; _nextDimRepair=0; }
+    BOOL hold=self.blackHoldEnabled;
+    if (hold) {
+        if (freshInput) [self clearBlackHold];
+        if (_heldStep && _dimmingStep!=_heldStep) _heldStep=0;
+        if (!freshInput && !_previewing && !(_wakeAttempts && idle<8)) {
+            _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
+            if (idle>=5 && (_dimmingStep==4 || _heldStep) && self.rendererIdle) {
+                if (_panelPowerState>0 && _dimmingStep!=4 && !underFloor) {
+                    // One local diagnostic per confirmed transition, without
+                    // recording content, input events or a stream of samples.
+                    if (!_holdConfirmed && now>=_nextHoldAttempt) {
+                        _holdConfirmed=YES;
+                        NSLog(@"息屏防闪已回读：图标隐藏，驱动档位 %ld，通电读数 %ld 尼特。",
+                              (long)_dimmingStep,(long)_currentNits);
+                    }
+                    return YES;
+                }
+                return [self maintainBlackHoldAt:now error:error];
+            }
+            // While icons are still rendered, compensate the ordinary dim
+            // step without cutting power or interfering with native blanking.
+            return !low || [self restoreLitBrightnessAt:now error:error];
+        }
+    }
     if (_directSleepSuspended) {
         // A complete native sleep and physical wake permits another direct
         // cutoff. A stale logical awake step alone must never rearm it.
@@ -989,7 +1112,8 @@ static io_registry_entry_t findBacklight(void) {
         }
     }
     if (newInput) { _offAttempts=0; _nextOffAttempt=0; }
-    BOOL cutoff=idle>=_idleCutoff || (!freshInput && (dimming || low) && (!_wakeAttempts || idle>=8));
+    BOOL cutoff=!hold &&
+        (idle>=_idleCutoff || (!freshInput && (dimming || low) && (!_wakeAttempts || idle>=8)));
     if (cutoff) {
         _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
         if (_panelPowerState==0) { _offAttempts=0; return YES; }
@@ -1046,7 +1170,8 @@ static io_registry_entry_t findBacklight(void) {
     // The native dim step can change before CurrentNits starts its fade.
     // While using native sleep, observe that transition at the main timer's
     // cadence, including the tick on which the logical step first changes.
-    if (!_intel && _directSleepSuspended && self.savedFloor && (_dimmingStep==2 || _dimmingStep==3)) {
+    if (!_intel && (_directSleepSuspended || self.blackHoldEnabled) && self.savedFloor &&
+        (_dimmingStep==2 || _dimmingStep==3)) {
         if (_dimmingStep!=previousStep) _watchDimUntil=now+1.0;
         if (!refreshed && now<_watchDimUntil && ![self refresh:error]) return NO;
     }
@@ -1070,6 +1195,10 @@ static io_registry_entry_t findBacklight(void) {
         }
         if (_dimmingStep!=1) return YES;
     } else {
+        if (self.blackHoldEnabled && health && ![self canWakePanel]) {
+            [self clearBlackHold];
+            return YES;
+        }
         if (![self handleDirectSleepAt:now error:error]) return NO;
         if (_panelPowerState<=0 || _dimmingStep==4) return YES;
         if ((health || !_protectionActive || _beforePreview) && ![self canWakePanel]) return YES;

@@ -79,6 +79,8 @@ static NSString *Nits(NSNumber *number) {
 @property (nonatomic, strong) TBPrecisionSlider *slider;
 @property (nonatomic, strong) NSTextField *selectionLabel, *currentLabel, *savedLabel, *errorLabel;
 @property (nonatomic, strong) NSTextField *lowLabel, *highLabel;
+@property (nonatomic, strong) NSTextField *policyLabel;
+@property (nonatomic, copy) NSString *appleIdlePolicy;
 @property (nonatomic, strong) NSButton *minusButton, *plusButton;
 @property (nonatomic, strong) NSNumber *previewed;
 @property (nonatomic) BOOL sessionActive;
@@ -99,6 +101,21 @@ static NSString *Nits(NSNumber *number) {
 }
 
 - (BOOL)visible { return self.window.isVisible; }
+
+- (void)updateBlackHoldEnabled:(BOOL)enabled supported:(BOOL)supported {
+    NSString *policy = @"保存后，助手会控制亮度，在闲置约 50 秒内直接息屏。退出时恢复原亮度设置。";
+    if (supported && enabled) {
+        policy = @"已开启息屏防闪。闲置时，系统会按原定时间隐藏图标。仅在开盖、主屏亮起且未锁屏时，"
+                  @"助手会尝试让面板保持通电。此功能可能增加耗电，可在菜单栏关闭。";
+    } else if (supported) {
+        policy = [policy stringByAppendingString:@"若息屏后仍闪白，可在菜单栏开启“息屏防闪”。"];
+    }
+    self.appleIdlePolicy = policy;
+    if (self.policyLabel && ![self.policyLabel.stringValue isEqualToString:policy]) {
+        self.policyLabel.stringValue = policy;
+        if (self.sessionActive) [self fitWindow];
+    }
+}
 
 - (NSButton *)stepButton:(NSString *)symbol label:(NSString *)title action:(SEL)action {
     NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol
@@ -174,9 +191,10 @@ static NSString *Nits(NSNumber *number) {
                                NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeLeading, 3);
     NSStackView *metrics = Stack(@[current, saved], NSUserInterfaceLayoutOrientationHorizontal, NSLayoutAttributeTop, 12);
     metrics.distribution = NSStackViewDistributionFillEqually;
-    NSTextField *policy = Note(nativeIdle
+    if (!nativeIdle && !self.appleIdlePolicy) [self updateBlackHoldEnabled:NO supported:NO];
+    self.policyLabel = Note(nativeIdle
         ? @"保存后，助手按设备亮度和系统调暗系数守住下限。高于下限可以继续调暗，息屏和唤醒由 macOS 控制。"
-        : @"保存后由工具控制触控栏亮度。在系统闲置调暗前直接息屏（最长约 50 秒），退出工具时恢复原亮度设置。");
+        : self.appleIdlePolicy);
     self.errorLabel = Note(@"");
     self.errorLabel.textColor = NSColor.systemRedColor;
     self.errorLabel.hidden = YES;
@@ -189,7 +207,7 @@ static NSString *Nits(NSNumber *number) {
     confirm.keyEquivalent = @"\r";
     NSStackView *buttons = Stack(@[Spacer(), dismiss, confirm], NSUserInterfaceLayoutOrientationHorizontal,
                                  NSLayoutAttributeCenterY, 8);
-    NSStackView *body = Stack(@[intro, card, metrics, policy, self.errorLabel, divider, buttons],
+    NSStackView *body = Stack(@[intro, card, metrics, self.policyLabel, self.errorLabel, divider, buttons],
                                NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeLeading, 16);
     NSView *content = self.window.contentView;
     [content addSubview:body];
@@ -200,7 +218,7 @@ static NSString *Nits(NSNumber *number) {
         [body.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-16],
         [instruction.widthAnchor constraintEqualToAnchor:intro.widthAnchor],
     ]];
-    for (NSView *v in @[intro, card, metrics, policy, self.errorLabel, divider, buttons]) {
+    for (NSView *v in @[intro, card, metrics, self.policyLabel, self.errorLabel, divider, buttons]) {
         [v.widthAnchor constraintEqualToAnchor:body.widthAnchor].active = YES;
     }
     self.window.initialFirstResponder = self.slider;
