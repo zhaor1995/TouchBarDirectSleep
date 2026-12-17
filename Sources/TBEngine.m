@@ -25,6 +25,11 @@ static BOOL fail(NSError **error, NSString *reason) {
     if (error) *error = [NSError errorWithDomain:@"TouchBarDirectSleep" code:1 userInfo:@{NSLocalizedDescriptionKey:reason}];
     return NO;
 }
+static BOOL intelNotReady(NSError **error, NSString *reason) {
+    if (error) *error = [NSError errorWithDomain:@"TouchBarDirectSleep" code:3
+        userInfo:@{NSLocalizedDescriptionKey:reason, @"TBIntelRetryable":@YES}];
+    return NO;
+}
 static BOOL validFraction(id n) {
     return [n isKindOfClass:NSNumber.class] && isfinite([n doubleValue]) && [n doubleValue] >= 0 && [n doubleValue] <= 1;
 }
@@ -75,6 +80,7 @@ static io_registry_entry_t findBacklight(void) {
     NSDictionary *_state, *_stateEnvelope;
     TBIntelHID *_intel;
     NSError *_loadError;
+    NSString *_unsupportedModel;
     id _brightness, _dimming;
     int _display;
     io_registry_entry_t _panel;
@@ -110,13 +116,25 @@ static io_registry_entry_t findBacklight(void) {
 
 // Use the hardware model so an x86_64 process under Rosetta still selects
 // the Apple Silicon backend. Intel models must also pass the HID device probe.
-- (TBIntelHID *)newIntelBackend {
+- (NSString *)hardwareModel {
     char model[64]={0}; size_t length=sizeof(model);
-    if (sysctlbyname("hw.model",model,&length,NULL,0)) return nil;
+    return sysctlbyname("hw.model",model,&length,NULL,0) ? @"" : @(model);
+}
+
+- (TBIntelHID *)newIntelBackend {
+    NSString *name=[self hardwareModel];
+    const char *model=name.UTF8String;
     int family=0, variant=0, consumed=0;
     if (sscanf(model,"MacBookPro%d,%d%n",&family,&variant,&consumed)!=2 || model[consumed] ||
         family<13 || family>16) return nil;
-    return [TBIntelHID new];
+    if (family>=15 && variant>=1 && variant<=4) return [TBIntelHID new];
+    if (family<=14 && variant==1)
+        _unsupportedModel=[NSString stringWithFormat:@"%@ 没有内建 Touch Bar。",name];
+    else if (family<=14 && (variant==2 || variant==3))
+        _unsupportedModel=[NSString stringWithFormat:@"%@ 配备的是 Apple T1。当前版本支持 2018–2020 年的 Intel T2 机型，暂不支持 T1。",name];
+    else
+        _unsupportedModel=[NSString stringWithFormat:@"暂不支持这款 Intel Mac（%@）。",name];
+    return nil;
 }
 
 - (instancetype)initWithStateDirectory:(NSString *)path {
@@ -404,6 +422,7 @@ static io_registry_entry_t findBacklight(void) {
 }
 
 - (BOOL)connect:(NSError **)error {
+    if (_unsupportedModel) return fail(error,_unsupportedModel);
     if (_loadError) { if (error) *error = _loadError; return NO; }
     if (_intel) {
         _intelReadValid=NO;
@@ -412,9 +431,9 @@ static io_registry_entry_t findBacklight(void) {
         _panelMax=_intel.maximumMilliNits/1000.0;
         _currentNits=(NSInteger)lround(_intel.currentMilliNits/1000.0);
         _dimmingStep=[self intelDimmingStep];
-        if (_dimmingStep<0) {
+        if (_dimmingStep<0 || _intel.powerStep<1 || _intel.attenuationPermille<0) {
             _dimming=nil;
-            return fail(error,@"无法确认 Intel 触控栏的调光状态。请轻触唤亮后重试。");
+            return intelNotReady(error,@"Intel 触控栏的调光状态尚未就绪。");
         }
         _intelReadValid=YES;
         if (_dimmingStep==4 || ([self intelHasLiveFactor] && _intel.powerStep==_systemStep &&
@@ -423,8 +442,8 @@ static io_registry_entry_t findBacklight(void) {
         return YES;
     }
     if (!_brightness) {
-        char model[64]={0}; size_t length=sizeof(model);
-        if (sysctlbyname("hw.model",model,&length,NULL,0) || (strcmp(model,"MacBookPro17,1") && strcmp(model,"Mac14,7")))
+        NSString *model=[self hardwareModel];
+        if (![model isEqual:@"MacBookPro17,1"] && ![model isEqual:@"Mac14,7"])
             return fail(error,@"此工具适用于配备受支持 Touch Bar 的 MacBook Pro。");
         static dispatch_once_t once;
         dispatch_once(&once,^{
@@ -521,8 +540,10 @@ static io_registry_entry_t findBacklight(void) {
 - (BOOL)checkCompatibility:(NSError **)error {
     if (![self refresh:error]) return NO;
     if (!_intel) return YES;
-    if (_systemStep<1 || _intel.powerStep<1 || _intel.attenuationPermille<0)
-        return fail(error,@"此 Intel 触控栏未提供保护亮度下限所需的调暗状态和系数。");
+    if (_systemStep<1) {
+        _dimming=nil;
+        return intelNotReady(error,@"此 Intel 触控栏尚未提供保护亮度下限所需的调暗状态和系数。");
+    }
     Class client=[_dimming class];
     return methodMatches(client,@selector(dimToStep:withPeriod:andCoefficient:),"B32@0:8q16f24f28") ||
            methodMatches(client,@selector(dimToStep:withPeriod:),"B28@0:8q16f24") ||

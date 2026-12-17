@@ -6,10 +6,18 @@
 
 ## 安装
 
-1. 下载 [Touch Bar 亮度助手 2.3.0 通用安装包](https://github.com/zhaor1995/TouchBarDirectSleep/releases/download/v2.3.0/TouchBarDirectSleep-2.3.0.zip)，适用于下表中的 Intel T2、M1 和 M2 机型。
+1. 下载 [Touch Bar 亮度助手 2.3.1 通用安装包](https://github.com/zhaor1995/TouchBarDirectSleep/releases/download/v2.3.1/TouchBarDirectSleep-2.3.1.zip)，适用于下表中的 Intel T2、M1 和 M2 机型。
 2. 完整解压 ZIP，双击 `Install.command`。安装器优先使用访达的“应用程序”文件夹（`/Applications`）。该位置不可写或同名应用由其他用户管理时，会安装到个人“应用程序”文件夹（`~/Applications`）。安装完成后可在启动台搜索“Touch Bar 亮度助手”，也可从菜单栏打开。已有版本可直接升级，亮度下限会保留。
 
 发布包采用本地签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请确认文件来源后参照 [Apple 的开启说明](https://support.apple.com/zh-cn/102445)。
+
+### Intel T2 升级与连接
+
+如果旧版可以使用，升级时却提示“无法打开 Intel T2 的 Touch Bar 亮度设备”，请直接用 2.3.1 的 `Install.command` 覆盖安装。无需卸载。双击解压目录中的应用可能会唤起仍在运行的旧版。
+
+安装器会先让已注册的旧版助手释放设备，再由新版检查亮度接口。新版后台进程也会确认自己可以读取设备。升级检查失败时，安装器会尝试重新启动原版并保留校准设置。
+
+打开时若看到“正在连接 Touch Bar”，请保持窗口打开。设备恢复后，前台窗口会自动进入校准。如果提示设备被占用，可先退出其他同时调节触控栏亮度的工具。macOS 拒绝访问时，助手会显示系统错误码。
 
 ## 校准亮度
 
@@ -49,7 +57,7 @@
 | 配备 T1 的 Intel 机型（2016–2017） | 硬件接口不同，暂不支持 |
 | 13 英寸 M1（2020）、M2（2022） | 默认直接息屏，兼容的系统可选“息屏防闪” |
 
-M1 的校准和直接息屏已在 macOS 15.5 实机验证。Intel 的曲线管理、调暗保护、睡眠边界及恢复逻辑经模拟设备回归验证。协议可参考 [Intel T2 背光实测记录](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/blob/main/docs/TECHNICAL.md#intelt2-backend)。软件读取的是驱动状态，无法直接测量实体面板的白闪。
+M1 的校准和直接息屏已在 macOS 15.5 实机验证。Intel 的设备发现、曲线管理、调暗保护、睡眠边界及恢复逻辑经模拟设备回归验证。协议可参考 [Intel T2 背光实测记录](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/blob/main/docs/TECHNICAL.md#intelt2-backend)。软件读取的是驱动状态，无法直接测量实体面板的白闪。
 
 每块面板的稳定亮度都可能不同。这个方法用于低亮度触发的闪烁，其他原因造成的闪烁仍可能出现。系统升级可能影响兼容性。
 

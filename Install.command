@@ -75,8 +75,6 @@ autoload -Uz is-at-least
 is-at-least 11.3 "$(SYSTEM_VERSION_COMPAT=0 /usr/bin/sw_vers -productVersion)" || die '需要 macOS 11.3 或更高版本。'
 [[ "$(ident "$sourceApp")" == "$label.app" ]] || die '请完整解压 ZIP 后再运行安装程序。'
 /usr/bin/codesign --verify --strict "$sourceApp" || die '应用完整性检查失败。'
-# The app probes the Touch Bar hardware before the installer changes anything.
-"$sourceExe" --check || die '无法使用这台 Mac 的触控栏亮度接口，安装已停止。'
 /bin/mkdir -p "$agents" "$library/Application Support"
 /usr/bin/shlock -p $$ -f "$lock" || die '另一个安装或卸载操作正在进行。'
 scratch=''
@@ -111,6 +109,15 @@ if [[ "$prior" == "$exe" ]] && [[ -d "$app" ]] && /usr/bin/diff -qr "$sourceApp"
     register_and_show || die '未能打开已安装的应用。'
     print '当前版本正在运行，已打开亮度面板。'
     exit 0
+fi
+# An installed agent can hold the same HID interface the probe needs. Only
+# defer the probe when rollback can restart a known, installed agent.
+deferCheck=0
+if (( wasLoaded )) && [[ -x "$prior" && "$prior" == */"$relativeExe" ]] &&
+    [[ "$(ident "${prior%/$relativeExe}")" == "$label.app" ]]; then
+    deferCheck=1
+else
+    "$sourceExe" --check || die '无法使用这台 Mac 的触控栏亮度接口，安装已停止。'
 fi
 scratch=$(/usr/bin/mktemp -d "$apps/.touchbar-upgrade.XXXXXXXX")
 /usr/bin/ditto "$sourceApp" "$scratch/$name"
@@ -187,6 +194,9 @@ if (( wasLoaded )); then
     wait_unloaded || die '旧后台项目未能在 15 秒内退出。'
 fi
 "$sourceExe" --stop || die '原有亮度助手未能退出。'
+if (( deferCheck )); then
+    "$sourceExe" --check || die '新版未能连接触控栏，已保留旧版和亮度设置。'
+fi
 [[ ! -f "$support/BrightnessState.plist" ]] || /bin/cp -p "$support/BrightnessState.plist" "$scratch/old.state"
 snapshot=1
 if [[ -e "$app" ]]; then
@@ -208,6 +218,7 @@ for f in "${savedFiles[@]}"; do /bin/cp -p "$bundle/Uninstall.command" "$support
 bootstrap_agent || die '未能注册新版登录项。'
 newJob=1
 wait_running "$exe" || die '新版后台进程未能持续运行。'
+"$exe" --confirm-install || die '新版后台进程未能确认触控栏连接。'
 register_and_show || die '亮度面板未能打开。'
 trap cleanup EXIT
 trap - HUP INT TERM

@@ -10,6 +10,8 @@
 
 static NSString *const ShowPanel = @"local.touchbar-direct-sleep.show";
 static NSString *const StopApp = @"local.touchbar-direct-sleep.stop";
+static NSString *const CheckOwner = @"local.touchbar-direct-sleep.check";
+static NSString *const OwnerReady = @"local.touchbar-direct-sleep.checked";
 
 static NSString *stateDirectory(void) {
     NSString *library = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
@@ -38,6 +40,45 @@ static void printError(NSError *error) {
     fprintf(stderr, "%s\n", (error.localizedDescription ?: @"Touch Bar 操作未成功。").UTF8String);
 }
 
+static BOOL intelRetryable(NSError *error) {
+    return [error.userInfo[@"TBIntelRetryable"] boolValue];
+}
+
+// Only the command-line installer waits here. The GUI already polls the engine.
+static BOOL checkForInstaller(TBEngine *engine, NSError **error) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 3.0;
+    while (YES) {
+        NSError *cause = nil;
+        if ([engine checkCompatibility:&cause]) return YES;
+        NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+        if (!intelRetryable(cause) || remaining <= 0) {
+            if (error) *error = cause;
+            return NO;
+        }
+        [NSThread sleepForTimeInterval:MIN(0.25, remaining)];
+    }
+}
+
+// A Terminal probe and a login agent have different execution contexts.
+// Ask the installed agent to verify its own handle, without opening a second
+// HID client. Only a random correlation ID and a readiness flag are exchanged.
+static BOOL confirmIntelAgent(NSString *recipient) {
+    NSDistributedNotificationCenter *center = NSDistributedNotificationCenter.defaultCenter;
+    NSString *request = NSUUID.UUID.UUIDString;
+    __block BOOL ready = NO;
+    id observer = [center addObserverForName:OwnerReady object:request queue:nil usingBlock:^(NSNotification *note) {
+        ready = [note.userInfo[@"ready"] isEqual:@YES];
+    }];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 5.0;
+    do {
+        [center postNotificationName:CheckOwner object:recipient
+                            userInfo:@{@"request":request} deliverImmediately:YES];
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
+    } while (!ready && NSProcessInfo.processInfo.systemUptime < deadline);
+    [center removeObserver:observer];
+    return ready;
+}
+
 // Return as soon as the existing app has released its hardware ownership.
 static int stopOwner(void) {
     int fd = openLock(NO);
@@ -53,9 +94,11 @@ static int stopOwner(void) {
     return 1;
 }
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, NSWindowDelegate>
 @property(nonatomic, strong) TBEngine *engine;
 @property(nonatomic, strong) TBPanel *panel;
+@property(nonatomic, strong) NSWindow *intelNotice;
+@property(nonatomic) BOOL waitingForIntel;
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic, strong) NSMenuItem *status, *recoveryItem;
 @property(nonatomic, strong) NSMenuItem *blackHoldItem, *blackHoldNote;
@@ -95,6 +138,9 @@ static int stopOwner(void) {
      suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     [center addObserver:self selector:@selector(stop:) name:StopApp object:notificationObject()
      suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    if (self.agent && self.engine.usesNativeIdle)
+        [center addObserver:self selector:@selector(confirmDevice:) name:CheckOwner object:notificationObject()
+         suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(sleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
     [workspace addObserver:self selector:@selector(wake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
@@ -160,9 +206,15 @@ static int stopOwner(void) {
     BOOL ok = [self.engine tick:&error];
     [self updateTimerForTransition:ok && self.engine.watchingIdleTransition];
     if (self.panel.visible) [self.panel updateCurrent:(ok || self.engine.usesNativeIdle) ? [self currentReading] : nil];
-    if (!ok) { [self report:error]; return; }
-    if (self.lastError && self.panel.visible) [self.panel showError:@""];
-    self.lastError = nil;
+    if (!ok) [self report:error];
+    else {
+        if (self.lastError && self.panel.visible) [self.panel showError:@""];
+        self.lastError = nil;
+    }
+    // A successful poll or a change to a non-transient error warrants a
+    // fresh read. Never steal focus from another app or reopen a closed window.
+    if (self.waitingForIntel && !intelRetryable(error) && NSApp.isActive && self.intelNotice.isKeyWindow)
+        [self openPanel:nil];
 }
 - (void)sleep:(NSNotification *)note {
     self.displaySleeping = YES;
@@ -172,6 +224,13 @@ static int stopOwner(void) {
 }
 - (void)wake:(NSNotification *)note { self.displaySleeping = NO; [self tick]; }
 - (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
+- (void)confirmDevice:(NSNotification *)note {
+    NSString *request = note.userInfo[@"request"];
+    if (![request isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:request]) return;
+    if (![self.engine checkCompatibility:nil]) return;
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:OwnerReady object:request
+                                                               userInfo:@{@"ready":@YES} deliverImmediately:YES];
+}
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item != self.blackHoldItem) return YES;
     return self.engine.blackHoldSupported && !self.engine.previewing && self.engine.savedFloor > 0;
@@ -245,10 +304,38 @@ static int stopOwner(void) {
         [failure runModal];
     }
 }
+- (void)showIntelNotice:(NSError *)error {
+    self.waitingForIntel = intelRetryable(error);
+    if (!self.intelNotice) {
+        self.intelNotice = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 100)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+        self.intelNotice.releasedWhenClosed = NO;
+        self.intelNotice.delegate = self;
+        [self.intelNotice center];
+    }
+    self.intelNotice.title = self.waitingForIntel ? @"正在连接 Touch Bar" : @"无法读取 Touch Bar";
+    NSString *message = error.localizedDescription ?: @"触控栏暂时无法响应。";
+    if (self.waitingForIntel)
+        message = [message stringByAppendingString:@"\n\n连接恢复后会自动打开校准窗口。关闭此窗口可取消等待。"];
+    NSTextField *label = [NSTextField wrappingLabelWithString:message];
+    CGFloat height = ceil([label.cell cellSizeForBounds:NSMakeRect(0, 0, 380, CGFLOAT_MAX)].height);
+    [self.intelNotice setContentSize:NSMakeSize(420, height + 40)];
+    label.frame = NSMakeRect(20, 20, 380, height);
+    self.intelNotice.contentView.subviews = @[label];
+    [NSApp activateIgnoringOtherApps:NO];
+    [self.intelNotice makeKeyAndOrderFront:nil];
+}
+- (void)windowWillClose:(NSNotification *)note {
+    if (note.object == self.intelNotice) self.waitingForIntel = NO;
+}
 - (void)openPanel:(id)sender {
     NSError *error = nil;
     if (![self.engine refresh:&error]) {
         [self report:error];
+        if (self.engine.usesNativeIdle) {
+            if (!self.panel.visible) [self showIntelNotice:error];
+            return;
+        }
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"暂时无法读取 Touch Bar";
@@ -256,6 +343,7 @@ static int stopOwner(void) {
         [alert runModal];
         return;
     }
+    [self.intelNotice close];
     NSInteger saved = self.engine.savedFloor;
     NSNumber *reading = [self currentReading];
     BOOL awake = reading != nil;
@@ -288,7 +376,7 @@ int main(int argc, char **argv) {
             do { @autoreleasepool {
                 NSError *readError=nil;
                 NSMutableDictionary *values=[NSMutableDictionary dictionary];
-                BOOL ready=[mode isEqual:@"--check"] ? [engine checkCompatibility:&readError] : [engine refresh:&readError];
+                BOOL ready=[mode isEqual:@"--check"] ? checkForInstaller(engine, &readError) : [engine refresh:&readError];
                 if (ready) {
                     [values addEntriesFromDictionary:@{
                         @"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
@@ -311,6 +399,10 @@ int main(int argc, char **argv) {
             return 0;
         }
         if ([mode isEqualToString:@"--stop"]) return stopOwner();
+        if ([mode isEqualToString:@"--confirm-install"]) {
+            TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
+            return (!engine.usesNativeIdle || confirmIntelAgent(notificationObject())) ? 0 : 1;
+        }
         if ([mode isEqualToString:@"--restore"]) {
             int fd = openLock(NO);
             if (fd < 0 && errno != ENOENT) return 1;

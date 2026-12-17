@@ -21,6 +21,35 @@ static BOOL failed(NSError **error, NSString *message) {
     return NO;
 }
 
+static NSError *connectionError(NSString *message, IOReturn result, BOOL retryable) {
+    if (result != kIOReturnSuccess)
+        message = [message stringByAppendingFormat:@"（IOKit 0x%08x）", (unsigned)result];
+    return [NSError errorWithDomain:@"TouchBarIntelHID" code:result ?: 2
+                           userInfo:@{NSLocalizedDescriptionKey:message, @"TBIntelRetryable":@(retryable)}];
+}
+
+static NSError *deviceError(IOReturn result) {
+    switch (result) {
+        case kIOReturnNotPermitted:
+        case kIOReturnNotPrivileged:
+            return connectionError(@"macOS 拒绝访问触控栏亮度设备。请检查系统是否提示授权，并在当前用户的桌面打开助手。", result, NO);
+        case kIOReturnBusy:
+        case kIOReturnExclusiveAccess:
+            return connectionError(@"触控栏亮度设备正在被占用。请退出同时运行的其他触控栏调光工具。", result, YES);
+        case kIOReturnSuccess:
+            return connectionError(@"触控栏没有返回完整的亮度、模式和调暗报告。", result, YES);
+        default:
+            return connectionError(@"暂时无法连接触控栏亮度设备。请确认 Mac 已唤醒。", result, YES);
+    }
+}
+
+static BOOL isDFR(IOHIDDeviceRef device) {
+    // PrimaryUsage alone can omit DFR on a composite HID descriptor.
+    id page = (__bridge id)IOHIDDeviceGetProperty(device, CFSTR(kIOHIDPrimaryUsagePageKey));
+    id usage = (__bridge id)IOHIDDeviceGetProperty(device, CFSTR(kIOHIDPrimaryUsageKey));
+    return ([page isEqual:@0xff12] && [usage isEqual:@1]) || IOHIDDeviceConformsTo(device, 0xff12, 1);
+}
+
 static uint32_t littleEndianWord(const uint8_t *bytes) {
     uint32_t value;
     memcpy(&value, bytes, sizeof(value));
@@ -30,6 +59,7 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 @implementation TBIntelHID {
     IOHIDDeviceRef _device;
     NSArray *_curveElements;
+    IOReturn _readError;
 }
 
 - (void)disconnect {
@@ -44,29 +74,62 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 
 - (BOOL)connect:(NSError **)error {
     if (_device) return YES;
-    IOHIDManagerRef manager = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
-    if (!manager) return failed(error, @"无法连接到 HID 服务。");
-    // The keyboard backlight can share this USB product ID; require the DFR collection.
-    NSDictionary *match = @{@kIOHIDVendorIDKey: @0x05ac, @kIOHIDProductIDKey: @0x8102,
-                            @kIOHIDPrimaryUsagePageKey: @0xff12, @kIOHIDPrimaryUsageKey: @1,
-                            @kIOHIDTransportKey: @"USB"};
+    // The selected device outlives the enumeration manager. Only open the
+    // Touch Bar collection, never the keyboard backlight sharing its product ID.
+    IOHIDManagerRef manager = IOHIDManagerCreate(NULL, kIOHIDManagerOptionIndependentDevices);
+    if (!manager) {
+        if (error) *error = connectionError(@"暂时无法连接 HID 服务。", 0, YES);
+        return NO;
+    }
+    NSDictionary *match = @{@kIOHIDVendorIDKey: @0x05ac, @kIOHIDProductIDKey: @0x8102};
     IOHIDManagerSetDeviceMatching(manager, (__bridge CFDictionaryRef)match);
     NSSet *devices = CFBridgingRelease(IOHIDManagerCopyDevices(manager));
-    if (devices.count == 1) {
-        IOHIDDeviceRef device = (__bridge IOHIDDeviceRef)devices.anyObject;
-        if (IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) == kIOReturnSuccess)
-            _device = (IOHIDDeviceRef)CFRetain(device);
-    }
     CFRelease(manager);
-    return _device != NULL || failed(error, @"无法打开 Intel T2 的 Touch Bar 亮度设备。");
+    NSError *failure = nil;
+    id selected = nil;
+    for (id item in devices) {
+        IOHIDDeviceRef candidate = (__bridge IOHIDDeviceRef)item;
+        if (!isDFR(candidate)) continue;
+        IOReturn result = IOHIDDeviceOpen(candidate, kIOHIDOptionsTypeNone);
+        if (result != kIOReturnSuccess) {
+            if (result == kIOReturnExclusiveAccess) IOHIDDeviceClose(candidate, kIOHIDOptionsTypeNone);
+        } else {
+            // Probe with GET only. Enumeration can include a stale service
+            // during wake. Do not pick by count or by NSSet iteration order.
+            _device = candidate; // borrowed from devices during the read
+            BOOL valid = [self readReports] && _powerStep >= 1 && _attenuationPermille >= 0;
+            _device = NULL;
+            if (valid && !selected) {
+                selected = item;
+                continue;
+            }
+            IOHIDDeviceClose(candidate, kIOHIDOptionsTypeNone);
+            if (valid) {
+                IOHIDDeviceClose((__bridge IOHIDDeviceRef)selected, kIOHIDOptionsTypeNone);
+                if (error) *error = connectionError(@"检测到多个可用的 Touch Bar 亮度设备，无法安全选择，已停止调节。", 0, NO);
+                return NO;
+            }
+            result = _readError;
+        }
+        NSError *issue = deviceError(result);
+        if (!failure || ![issue.userInfo[@"TBIntelRetryable"] boolValue] ||
+            ([failure.userInfo[@"TBIntelRetryable"] boolValue] && result != kIOReturnSuccess)) failure = issue;
+    }
+    if (!selected) {
+        if (error) *error = failure ?: connectionError(@"系统暂未识别到 Intel T2 触控栏的亮度接口。", 0, YES);
+        return NO;
+    }
+    _device = (__bridge_retained IOHIDDeviceRef)selected;
+    return YES;
 }
 
 // Separating transport from decoding lets tests exercise the same readback and rollback paths.
 - (NSData *)report:(uint8_t)reportID length:(NSUInteger)length {
     NSMutableData *data = [NSMutableData dataWithLength:length];
     CFIndex actual = (CFIndex)length;
-    if (IOHIDDeviceGetReport(_device, kIOHIDReportTypeFeature, reportID, data.mutableBytes, &actual) ||
-        actual != (CFIndex)length) return nil;
+    IOReturn result = IOHIDDeviceGetReport(_device, kIOHIDReportTypeFeature, reportID, data.mutableBytes, &actual);
+    if (result && !_readError) _readError = result;
+    if (result || actual != (CFIndex)length) return nil;
     return data;
 }
 - (BOOL)sendReport:(NSData *)data {
@@ -111,15 +174,20 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
     uint32_t factor = littleEndianWord(p + 7);
     if (factor <= 1000) _attenuationPermille = factor;
 }
-- (BOOL)refresh:(NSError **)error {
-    if (![self connect:error]) return NO;
+- (BOOL)readReports {
+    _readError = kIOReturnSuccess;
     NSData *mode = [self modeReport];
     [self readNativePower];
-    if (!mode || ![self applyReadings:mode]) {
-        [self disconnect];
-        return failed(error, @"Intel Touch Bar 未返回兼容的亮度和模式报告。");
-    }
-    return YES;
+    return mode && [self applyReadings:mode];
+}
+- (BOOL)refresh:(NSError **)error {
+    if (![self connect:error]) return NO;
+    // Re-read the selected service: the last candidate examined need not
+    // have been the one we kept. A dead handle must not survive a failed GET.
+    if ([self readReports] && !_readError) return YES;
+    [self disconnect];
+    if (error) *error = deviceError(_readError);
+    return NO;
 }
 
 - (BOOL)changeMode:(uint8_t)mode {
