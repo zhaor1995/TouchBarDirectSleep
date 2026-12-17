@@ -87,7 +87,7 @@ static io_registry_entry_t findBacklight(void) {
     double _panelMin, _panelMax;
     NSInteger _currentNits, _dimmingStep, _panelPowerState;
     BOOL _previewing, _switchedOff, _protectionActive, _directSleepSuspended;
-    double _previousIdle, _nextHealthCheck;
+    double _previousIdle, _nextHealthCheck, _nextMinimumCheck;
     unsigned int _lowReadings, _wakeAttempts;
     double _nextWakeAttempt, _nextOffAttempt, _nextDimRepair;
     NSUInteger _offAttempts, _litRepairAttempts;
@@ -104,7 +104,9 @@ static io_registry_entry_t findBacklight(void) {
     double _nextIntelCurveCheck;
     NSNumber *_brightIntelAmbient;
     uint32_t _brightIntelMilliNits;
-    NSInteger _systemStep;
+    NSInteger _systemStep, _reportedSystemStep;
+    NSInteger _retryHIDStep, _retryDFRStep;
+    double _previewDeadline;
     NSUInteger _intelDimAttempts;
     double _nextIntelDimAttempt;
     BOOL _intelReadValid;
@@ -226,12 +228,18 @@ static io_registry_entry_t findBacklight(void) {
     }
     if ([_dimming respondsToSelector:@selector(flushPropertyCache)]) [_dimming flushPropertyCache];
     NSInteger step=[_dimming getDimmingStep];
-    return step>=1 && step<=4 ? step : -1;
+    // 0 is a real uninitialised host state. Distinguish a missing client
+    // (-1) and an unrecognised value (-2) from an explicit OFF (4).
+    return step>=0 && step<=4 ? step : -2;
 }
 
 - (NSInteger)intelDimmingStep {
     NSInteger hid=_intel.powerStep;
-    _systemStep=[self intelSystemDimmingStep];
+    _reportedSystemStep=[self intelSystemDimmingStep];
+    _systemStep=_reportedSystemStep;
+    // The independent HID feature report already carries the native step.
+    // Do not invent an active step or override an explicit host sleep signal.
+    if ((_systemStep==0 || _systemStep==-1) && hid>=1 && hid<=4) _systemStep=hid;
     // Firmware and TouchBarServer can observe a transition at different times.
     // A reported OFF takes precedence even if the other source still reports dim.
     if (hid==4 || _systemStep==4) return 4;
@@ -261,7 +269,8 @@ static io_registry_entry_t findBacklight(void) {
         else if (!effective) status=@"unavailable";
         else status=effective.longLongValue>=self.savedFloor*1000 ? @"verified" : @"below";
     }
-    NSMutableDictionary *values=[@{@"hidStep":@(_intel.powerStep), @"systemStep":@(_systemStep),
+    NSMutableDictionary *values=[@{@"hidStep":@(_intel.powerStep), @"systemStep":@(_reportedSystemStep),
+             @"stepSource":(_reportedSystemStep==0 || _reportedSystemStep==-1) ? @"hid" : @"system+hid",
              @"rawFactorPermille":@(_intel.attenuationPermille), @"floorStatus":status,
              @"reportedMilliNits":@(_intel.currentMilliNits), @"automatic":@(_intel.isAutomatic)} mutableCopy];
     if (effective) values[@"estimatedMilliNits"]=effective;
@@ -274,8 +283,21 @@ static io_registry_entry_t findBacklight(void) {
            ![session[@"CGSSessionScreenIsLocked"] boolValue];
 }
 
+- (BOOL)canSetIntelCoefficient {
+    return methodMatches([_dimming class],@selector(dimToStep:withPeriod:andCoefficient:),"B32@0:8q16f24f28");
+}
+- (BOOL)canSetIntelNormalStep {
+    return methodMatches([_dimming class],@selector(dimToStep:withPeriod:),"B28@0:8q16f24");
+}
 - (BOOL)setIntelStep:(NSInteger)step factor:(NSInteger)factor error:(NSError **)error {
-    if (methodMatches([_dimming class], @selector(dimToStep:withPeriod:andCoefficient:), "B32@0:8q16f24f28")) {
+    BOOL normal=step==1 && factor==1000 && [self canSetIntelNormalStep];
+    if (![self canSetIntelCoefficient] && !normal) {
+        if (step!=_intel.powerStep || step!=_systemStep || ![self intelHasLiveFactor] ||
+            ![self canWakePanel] || ![self intelSessionAllowsCorrection])
+            return fail(error,@"系统未提供跨档调光接口，等待触控栏恢复活动。");
+        return [_intel adjustFactor:factor step:step expected:_intel.attenuationPermille error:error];
+    }
+    if ([self canSetIntelCoefficient]) {
         // AppleHIDALS converts this float back to integer permille by truncation.
         float coefficient=MIN(1.0f,nextafterf(factor/1000.0f,1.0f));
         if ([_dimming dimToStep:step withPeriod:0.0f andCoefficient:coefficient]) return YES;
@@ -283,8 +305,7 @@ static io_registry_entry_t findBacklight(void) {
             ![self intelHasLiveFactor] || ![self canWakePanel] || ![self intelSessionAllowsCorrection])
             return fail(error,@"系统未接受 Intel 触控栏的调光请求。");
     }
-    if (step==1 && factor==1000 &&
-        methodMatches([_dimming class], @selector(dimToStep:withPeriod:), "B28@0:8q16f24")) {
+    if (normal) {
         if ([_dimming dimToStep:1 withPeriod:0.0f]) return YES;
     }
     return fail(error,@"系统未接受 Intel 触控栏的调光请求。");
@@ -303,7 +324,10 @@ static io_registry_entry_t findBacklight(void) {
     uint64_t numerator=(uint64_t)nits*1000000;
     uint32_t base=_intel.currentMilliNits;
     NSInteger targetStep=1, factor=1000;
-    if (!fallback && sameStep && base>=(uint32_t)nits*1000) {
+    // A HID-only retry cannot switch to step 1. Keep retrying in place
+    // after a lost acknowledgement instead of permanently skipping the SET.
+    BOOL canSwitch=[self canSetIntelCoefficient] || [self canSetIntelNormalStep];
+    if ((!fallback || !canSwitch) && sameStep && base>=(uint32_t)nits*1000) {
         targetStep=oldStep;
         factor=(NSInteger)((numerator+base-1)/base);
     }
@@ -402,9 +426,16 @@ static io_registry_entry_t findBacklight(void) {
         [self clearIntelRetry];
         return YES;
     }
-    if (![self intelHasLiveFactor])
+    if (![self intelHasLiveFactor]) {
+        [self clearIntelRetry];
         return fail(error,@"暂时无法确认 Intel 触控栏调光后的亮度，下限助手将自动重试。");
+    }
+    // Backoff applies to one native state only. A dim/wake transition or a
+    // newly available host report must not inherit a previous 30-second delay.
+    if (_retryHIDStep!=_intel.powerStep || _retryDFRStep!=_reportedSystemStep) [self clearIntelRetry];
     if (now>=_nextIntelDimAttempt) {
+        _retryHIDStep=_intel.powerStep;
+        _retryDFRStep=_reportedSystemStep;
         _nextIntelDimAttempt=now+MIN(30U,1U<<MIN(_intelDimAttempts,5U));
         // After an unconfirmed in-place adjustment, try the normal step at
         // unity. Retry transient service/firmware failures without a write storm.
@@ -516,6 +547,12 @@ static io_registry_entry_t findBacklight(void) {
     if ([_dimming respondsToSelector:@selector(flushPropertyCache)]) [_dimming flushPropertyCache];
     return [_dimming getDimmingStep];
 }
+- (NSNumber *)configuredMinimumNits {
+    if (_intel || !_display) return nil;
+    NSDictionary *settings=[self snapshot:nil];
+    if (!settings) return nil;
+    return @(lround(_panelMin+[settings[@"minimum"] doubleValue]*(_panelMax-_panelMin)));
+}
 - (BOOL)refresh:(NSError **)error {
     if (![self connect:error]) return NO;
     if (_intel) {
@@ -544,10 +581,9 @@ static io_registry_entry_t findBacklight(void) {
         _dimming=nil;
         return intelNotReady(error,@"此 Intel 触控栏尚未提供保护亮度下限所需的调暗状态和系数。");
     }
-    Class client=[_dimming class];
-    return methodMatches(client,@selector(dimToStep:withPeriod:andCoefficient:),"B32@0:8q16f24f28") ||
-           methodMatches(client,@selector(dimToStep:withPeriod:),"B28@0:8q16f24") ||
-           fail(error,@"此系统未提供兼容的 Intel 触控栏调光接口。");
+    // The installer verifies the read path only. Calibration and every
+    // correction must independently establish the result by HID readback.
+    return YES;
 }
 - (BOOL)requireIntelActive:(NSError **)error {
     return !_intel || (_intel.powerStep==1 && _systemStep==1 && [self intelHasLiveFactor] && [self canWakePanel] && [self intelSessionAllowsCorrection]) || fail(error,@"触控栏正在息屏或调暗，请先轻触唤亮再试。");
@@ -800,6 +836,7 @@ static io_registry_entry_t findBacklight(void) {
     }
     if (![self beginEdit:error]) return NO;
     _previewing=YES; _protectionActive=NO; _lowReadings=0;
+    _previewDeadline=[self uptime]+30;
     if (![self manualLevel:level minimum:0 error:error]) {
         [self cancelPreview:nil];
         return NO;
@@ -884,10 +921,14 @@ static io_registry_entry_t findBacklight(void) {
     if (!_beforePreview) return YES;
     _previewing=NO;
     if (!self.savedFloor) return [self restore:error];
-    if (_intel && ![self releaseIntelCoefficient:error]) return NO;
+    // A correction made after an idle transition protects the saved floor.
+    // Replaying its old dim step here would put a just-awakened bar straight
+    // back to sleep and make the baseline impossible to recover.
+    if (_intel && _priorIntelStep==1 && ![self releaseIntelCoefficient:error]) return NO;
     if (![self refresh:error]) return NO;
     double reference=[_beforePreview[@"level"] doubleValue];
     BOOL ok=[self applyFloor:self.savedFloor reference:reference error:error];
+    if (ok && _intel) ok=[self reconcileIntelFloor:self.savedFloor fallback:NO activeOnly:YES error:error];
     if (ok && _intel) {
         NSMutableDictionary *next=[_state mutableCopy];
         [next removeObjectForKey:@"editBaseline"];
@@ -1055,17 +1096,17 @@ static io_registry_entry_t findBacklight(void) {
 }
 
 // Content blanking and the driver's dimming step are independent. Wait for
-// TouchBarServer to blank content; only then move the driver out of step 4.
+// TouchBarServer to blank content. Some hosts then reset their step to 0.
 // A successful write is provisional until a later driver sample confirms it.
 - (BOOL)maintainBlackHoldAt:(double)now error:(NSError **)error {
     if (now<_nextHoldAttempt) return YES;
     if (![self refresh:error]) return NO;
     if (_panelPowerState<0 || ![self canWakePanel] || [self idleSeconds]<5 || !self.rendererIdle) return YES;
     if (_panelPowerState>0 && _dimmingStep!=4 && _currentNits>=self.savedFloor) return YES;
-    if (_dimmingStep!=4 && (!_heldStep || _dimmingStep!=_heldStep)) return YES;
+    if (_panelPowerState!=0 && _dimmingStep!=4 && !_heldStep) return YES;
     // Bound all attempts per idle interval, including commands acknowledged
     // by the service but ignored by the display. Do not cycle power in a loop.
-    if (_holdAttempts>=3) return fail(error,@"未能确认息屏防闪已生效，等待下次使用触控栏。");
+    if (_holdAttempts>=3) return fail(error,@"未能确认息屏防闪已生效，等待触控栏恢复。");
     NSInteger target=_holdAttempts<2 ? 2 : 1;
     _nextHoldAttempt=now+0.5*(1U<<_holdAttempts++);
     _nextHealthCheck=0;
@@ -1096,23 +1137,29 @@ static io_registry_entry_t findBacklight(void) {
     if (!underFloor) { _litRepairAttempts=0; _nextDimRepair=0; }
     BOOL hold=self.blackHoldEnabled;
     if (hold) {
-        if (freshInput) [self clearBlackHold];
+        BOOL blank=self.rendererIdle;
+        // Remote or synthetic input can reset HID idle time indefinitely
+        // while the renderer stays blank. Never rearm the write budget on
+        // idle time alone. Wait for the renderer to leave its idle state.
+        if (!blank && (_holdAttempts || _heldStep)) [self clearBlackHold];
         if (_heldStep && _dimmingStep!=_heldStep) _heldStep=0;
+        if (blank && !_previewing && (_panelPowerState==0 || _dimmingStep==4 || _heldStep)) {
+            _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
+            if (_panelPowerState>0 && _dimmingStep!=4 && !underFloor) {
+                if (!_holdConfirmed && now>=_nextHoldAttempt) {
+                    _holdConfirmed=YES;
+                    NSLog(@"息屏防闪已回读：图标隐藏，驱动档位 %ld，通电读数 %ld 尼特。",
+                          (long)_dimmingStep,(long)_currentNits);
+                }
+                return YES;
+            }
+            if (_holdAttempts>=3 && now>=_nextHoldAttempt)
+                return fail(error,@"未能确认息屏防闪已生效，等待触控栏恢复。");
+            if (idle<5 || freshInput) return YES;
+            return [self maintainBlackHoldAt:now error:error];
+        }
         if (!freshInput && !_previewing && !(_wakeAttempts && idle<8)) {
             _wakeAttempts=0; _nextWakeAttempt=0; _lowReadings=0;
-            if (idle>=5 && (_dimmingStep==4 || _heldStep) && self.rendererIdle) {
-                if (_panelPowerState>0 && _dimmingStep!=4 && !underFloor) {
-                    // One local diagnostic per confirmed transition, without
-                    // recording content, input events or a stream of samples.
-                    if (!_holdConfirmed && now>=_nextHoldAttempt) {
-                        _holdConfirmed=YES;
-                        NSLog(@"息屏防闪已回读：图标隐藏，驱动档位 %ld，通电读数 %ld 尼特。",
-                              (long)_dimmingStep,(long)_currentNits);
-                    }
-                    return YES;
-                }
-                return [self maintainBlackHoldAt:now error:error];
-            }
             // While icons are still rendered, compensate the ordinary dim
             // step without cutting power or interfering with native blanking.
             return !low || [self restoreLitBrightnessAt:now error:error];
@@ -1164,6 +1211,15 @@ static io_registry_entry_t findBacklight(void) {
     return YES;
 }
 
+- (void)suspendForSleep {
+    [self clearBlackHold];
+    [self clearIntelRetry];
+    _nextHealthCheck=0;
+    _nextMinimumCheck=0;
+    // Keep the snapshot. Never attempt a rollback while displays are sleeping.
+    _previewing=NO;
+}
+
 - (BOOL)tick:(NSError **)error {
     double now=[self uptime];
     BOOL health=now>=_nextHealthCheck;
@@ -1179,11 +1235,34 @@ static io_registry_entry_t findBacklight(void) {
     return _lastIntelPollError==nil;
 }
 
+// Quitting an older agent restores the previous CoreBrightness settings.
+// When launched on a blank bar, prime its dedicated display before wake.
+// Use the saved floor and system setpoint only, never the off-state marker.
+- (BOOL)prepareSleepingMinimum:(NSError **)error {
+    if (![self rangeCheck:self.savedFloor error:error]) return NO;
+    NSDictionary *current=[self snapshot:error];
+    if (!current || ![self rememberOriginal:error]) return NO;
+    double minimum=MAX([self levelForNits:self.savedFloor],[_state[@"original"][@"minimum"] doubleValue]);
+    if ([current[@"automatic"] boolValue] || [current[@"level"] doubleValue]+1e-5<minimum ||
+        fabs([current[@"minimum"] doubleValue]-minimum)>1e-5) {
+        if (![self manualLevel:MAX(minimum,[current[@"level"] doubleValue]) minimum:minimum error:error]) return NO;
+        current=[self snapshot:error];
+        if (!current) return NO;
+    }
+    return (![current[@"automatic"] boolValue] && [current[@"minimum"] doubleValue]+1e-4>=minimum &&
+            [current[@"level"] doubleValue]+1e-4>=minimum) ||
+        fail(error,@"系统尚未确认唤醒时的亮度下限。");
+}
+
 - (BOOL)pollAt:(double)now health:(BOOL)health error:(NSError **)error {
     NSInteger previousStep=_dimmingStep;
     BOOL refreshed=health || !_display;
     if (refreshed) {
-        if (![self refresh:error]) { _protectionActive=NO; return NO; }
+        if (![self refresh:error]) {
+            _protectionActive=NO;
+            if (_intel) [self clearIntelRetry];
+            return NO;
+        }
         if (!_intel) _nextHealthCheck=now+1.0;
     } else {
         _dimmingStep=[self readDimmingStep];
@@ -1192,21 +1271,23 @@ static io_registry_entry_t findBacklight(void) {
     // While using native sleep, observe that transition at the main timer's
     // cadence, including the tick on which the logical step first changes.
     if (!_intel && (_directSleepSuspended || self.blackHoldEnabled) && self.savedFloor &&
-        (_dimmingStep==2 || _dimmingStep==3)) {
+        (_dimmingStep==2 || _dimmingStep==3 || _dimmingStep==4)) {
         if (_dimmingStep!=previousStep) _watchDimUntil=now+1.0;
         if (!refreshed && now<_watchDimUntil && ![self refresh:error]) return NO;
     }
+    if (_previewing && (now>=_previewDeadline || _dimmingStep>=2 || (!_intel && _panelPowerState==0)))
+        _previewing=NO;
     if (_intel) {
         if (![self canWakePanel] || ![self intelSessionAllowsCorrection]) {
-            _intelDimError=nil;
+            [self clearIntelRetry];
+            _previewing=NO;
             return YES;
         }
         if (_dimmingStep==4) { [self clearIntelRetry]; _ownedIntelStep=0; return YES; }
         if (_previewing) return YES;
-        if (_beforePreview) {
-            if (_dimmingStep!=1) return YES; // Recover an interrupted edit on the next active report.
-            if (![self cancelPreview:error]) return NO;
-        }
+        // Recover the baseline on an active report. While dimmed the saved
+        // floor still applies, including during an interrupted preview.
+        if (_beforePreview && _dimmingStep==1 && ![self cancelPreview:error]) return NO;
         if (self.savedFloor) {
             if ([self requireIntelActive:nil] && !_previewing && !_beforePreview) {
                 if (![self rememberOriginal:error] || ![self updateIntelAutoPolicy:self.savedFloor editing:NO error:error] ||
@@ -1219,6 +1300,28 @@ static io_registry_entry_t findBacklight(void) {
         if (self.blackHoldEnabled && health && ![self canWakePanel]) {
             [self clearBlackHold];
             return YES;
+        }
+        if (health && !_previewing && !_beforePreview && self.savedFloor && _panelPowerState==0 &&
+            now>=_nextMinimumCheck && [self canWakePanel]) {
+            _nextMinimumCheck=now+30;
+            if (![self prepareSleepingMinimum:error]) return NO;
+        }
+        // A timed-out slider value can be far below the floor. Roll it back
+        // before interpreting that value as a new native idle fade.
+        if (!_previewing && _beforePreview && _panelPowerState>0 && _dimmingStep<=1) {
+            if (![self canWakePanel]) return YES;
+            if (![self cancelPreview:error] || ![self refresh:error]) return NO;
+        }
+        // The native dim command precedes the first sub-floor sample. Stop
+        // that ramp at its onset instead of waiting until it crosses the floor.
+        // This one-shot request preserves the step and never changes power.
+        if (self.blackHoldEnabled && !_previewing && _dimmingStep!=previousStep &&
+            (_dimmingStep==2 || _dimmingStep==3) && _panelPowerState>0 &&
+            _currentNits>=self.savedFloor && [self idleSeconds]>=5 && [self canWakePanel] &&
+            !self.rendererIdle && [self refresh:nil] && _panelPowerState>0 &&
+            (_dimmingStep==2 || _dimmingStep==3)) {
+            [_dimming dimToStep:_dimmingStep withPeriod:0.0f andCoefficient:1.0f];
+            _nextHealthCheck=0;
         }
         if (![self handleDirectSleepAt:now error:error]) return NO;
         if (_panelPowerState<=0 || _dimmingStep==4) return YES;

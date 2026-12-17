@@ -19,6 +19,9 @@ static void encode32(uint8_t *bytes, uint32_t value) {
 @property BOOL curveReadOnly;
 @property(nonatomic,strong) NSNumber *ambientLux;
 @property(nonatomic,strong) NSNumber *overrideAutoLevel;
+@property(nonatomic,strong) NSNumber *reportedDFRStep;
+@property BOOL zeroAfterModeWrite;
+@property BOOL ignoreFactor, unknownLayout;
 @end
 
 @implementation SimulatedPanel
@@ -43,6 +46,7 @@ static void encode32(uint8_t *bytes, uint32_t value) {
     switch (reportID) {
         case 1:
             assert(length == 11);
+            bytes[1] = self.unknownLayout ? 0 : 5;
             bytes[2] = self.nativeStep;
             encode32(bytes + 7, self.coefficient);
             break;
@@ -69,6 +73,16 @@ static void encode32(uint8_t *bytes, uint32_t value) {
 }
 - (BOOL)sendReport:(NSData *)data {
     const uint8_t *bytes = data.bytes;
+    if (bytes[0] == 1) {
+        assert(data.length == 11 && bytes[1] == 5 && bytes[2] == self.nativeStep);
+        assert(self.nativeStep > 0 && self.nativeStep < 4 && self.coefficient > 0);
+        assert(!bytes[3] && !bytes[4] && !bytes[5] && !bytes[6] && !self.unknownLayout);
+        uint32_t word;
+        memcpy(&word, bytes + 7, 4);
+        if (!self.ignoreFactor) self.coefficient = CFSwapInt32LittleToHost(word);
+        self.commands++;
+        return YES;
+    }
     assert(self.nativeStep == 1);
     if (bytes[0] == 4) {
         assert(data.length == 116 && (bytes[3] == 1 || bytes[3] == 2));
@@ -90,6 +104,7 @@ static void encode32(uint8_t *bytes, uint32_t value) {
         }
         self.mode = bytes[3];
         [self applyAmbientLight];
+        if (self.zeroAfterModeWrite) self.coefficient = 0;
     } else {
         assert(bytes[0] == 3 && data.length == 14 && bytes[1] == 2 && self.mode == 1);
         uint32_t word;
@@ -101,7 +116,9 @@ static void encode32(uint8_t *bytes, uint32_t value) {
 }
 
 // Production DFR selector validation is architecture dependent, including BOOL.
-- (long long)getDimmingStep { return self.nativeStep; }
+- (long long)getDimmingStep {
+    return self.reportedDFRStep ? self.reportedDFRStep.longLongValue : self.nativeStep;
+}
 - (id)copyPropertyForKey:(id)key {
     assert([key isEqual:@"DFRTrustedLux"]);
     return self.ambientLux;
@@ -179,6 +196,155 @@ static void testDimmingStages(NSString *dir) {
     [engine sample];
     assert(panel.modeledOutput >= 60000 && panel.commands > commands);
     assert([engine restore:nil] && panel.mode == 2);
+}
+
+@interface HIDOnlyEngine : IntegrationEngine
+@end
+@implementation HIDOnlyEngine
+- (NSInteger)intelSystemDimmingStep {
+    [self setValue:nil forKey:@"dimming"];
+    return -1;
+}
+@end
+
+static void testHIDOnly(NSString *dir) {
+    HIDOnlyEngine *engine=[[HIDOnlyEngine alloc] initWithStateDirectory:dir];
+    SimulatedPanel *panel=engine.panel;
+    assert([engine checkCompatibility:nil] && !panel.commands);
+    assert([engine saveFloor:60 error:nil]);
+    panel.nativeStep=2;
+    panel.nominal=90000;
+    panel.coefficient=300;
+    [engine sample];
+    assert(panel.nativeStep==2 && panel.coefficient==667 && panel.modeledOutput>=60000);
+    assert([engine.intelDiagnostics[@"systemStep"] integerValue]==-1);
+    panel.coefficient=300;
+    panel.ignoreFactor=YES;
+    engine.clock+=1;
+    assert(![engine tick:nil] && [engine.intelDiagnostics[@"floorStatus"] isEqual:@"below"]);
+    panel.ignoreFactor=NO;
+    [engine sample];
+    assert(panel.modeledOutput>=60000 && panel.nativeStep==2);
+    NSUInteger writes=panel.commands;
+    panel.coefficient=300;
+    panel.unknownLayout=YES;
+    panel.nativeStep=3;
+    engine.clock+=1;
+    assert(![engine tick:nil] && panel.commands==writes);
+    panel.nativeStep=4;
+    panel.coefficient=0;
+    [engine sample];
+    assert(panel.commands==writes);
+    panel.unknownLayout=NO;
+    panel.nativeStep=1;
+    panel.coefficient=1000;
+    panel.nominal=27000;
+    [engine sample];
+    assert(panel.modeledOutput>=60000 && [engine restore:nil]);
+}
+
+static void testZeroDFRStep(NSString *dir) {
+    IntegrationEngine *engine = [[IntegrationEngine alloc] initWithStateDirectory:dir];
+    SimulatedPanel *panel = engine.panel;
+    // A real getDimmingStep return value of zero differs from a missing client.
+    // Report 1 still supplies the step and factor independently of that API.
+    panel.reportedDFRStep = @0;
+    assert([engine checkCompatibility:nil] && panel.commands == 0);
+    assert([engine previewNits:65 error:nil] && panel.modeledOutput == 65000);
+    assert([engine saveFloor:60 error:nil] && engine.savedFloor == 60);
+
+    panel.nativeStep = 2;
+    panel.nominal = 90000;
+    panel.coefficient = 300;
+    [engine sample];
+    assert(panel.modeledOutput >= 60000);
+    NSUInteger writes = panel.commands;
+    panel.nativeStep = 4;
+    panel.coefficient = 0;
+    panel.nominal = 0;
+    [engine sample];
+    assert(panel.commands == writes);
+
+    // An explicit OFF from DFR must still veto a stale positive HID report.
+    panel.reportedDFRStep = @4;
+    panel.nativeStep = 1;
+    panel.nominal = 27000;
+    panel.coefficient = 1000;
+    [engine sample];
+    assert(panel.commands == writes);
+    panel.reportedDFRStep = @0;
+    [engine sample];
+    assert(panel.modeledOutput >= 60000 && panel.commands > writes);
+    assert([engine restore:nil]);
+}
+
+static void testPowerLossDuringPreview(NSString *dir) {
+    IntegrationEngine *engine = [[IntegrationEngine alloc] initWithStateDirectory:dir];
+    SimulatedPanel *panel = engine.panel;
+    assert([engine saveFloor:60 error:nil] && !panel.commands);
+    panel.zeroAfterModeWrite = YES;
+    assert(![engine previewNits:27 error:nil]);
+    assert(panel.coefficient == 0 && panel.commands == 1 && panel.nominal == 146700);
+    panel.zeroAfterModeWrite = NO;
+    panel.coefficient = 1000;
+    [engine sample];
+    assert(!engine.previewing && panel.mode == 2 && panel.modeledOutput >= 60000);
+    assert([engine restore:nil]);
+}
+
+static void testPreviewExpiration(NSString *dir) {
+    IntegrationEngine *engine = [[IntegrationEngine alloc] initWithStateDirectory:dir];
+    SimulatedPanel *panel = engine.panel;
+    assert([engine saveFloor:60 error:nil]);
+    assert([engine previewNits:27 error:nil]);
+    [engine sample];
+    assert(engine.previewing && panel.modeledOutput == 27000);
+    engine.clock += 29;
+    [engine sample];
+    assert(!engine.previewing && engine.savedFloor == 60 && panel.modeledOutput >= 60000);
+
+    // A dim transition can arrive before the preview timeout.
+    assert([engine previewNits:27 error:nil]);
+    panel.nativeStep = 2;
+    panel.coefficient = 350;
+    [engine sample];
+    assert(!engine.previewing && panel.modeledOutput >= 60000);
+    panel.nativeStep = 1;
+    panel.coefficient = 1000;
+    [engine sample];
+    assert(engine.savedFloor == 60 && panel.modeledOutput >= 60000);
+
+    // OFF may be the first observed transition. Defer writes until wake.
+    assert([engine previewNits:27 error:nil]);
+    NSUInteger writes = panel.commands;
+    panel.nativeStep = 4;
+    panel.coefficient = 0;
+    [engine sample];
+    assert(!engine.previewing && panel.commands == writes);
+    panel.nativeStep = 1;
+    panel.coefficient = 1000;
+    [engine sample];
+    assert(engine.savedFloor == 60 && panel.modeledOutput >= 60000);
+    assert([engine restore:nil]);
+}
+
+static void testDimRetryAfterTransition(NSString *dir) {
+    IntegrationEngine *engine = [[IntegrationEngine alloc] initWithStateDirectory:dir];
+    SimulatedPanel *panel = engine.panel;
+    assert([engine saveFloor:60 error:nil]);
+    // Disagreement on an already bright panel must not trigger writes. Let
+    // that condition last long enough for the old retry delay to reach 30 s.
+    panel.reportedDFRStep = @2;
+    for (int i = 0; i < 32; ++i) {
+        engine.clock += 1.0;
+        [engine tick:nil];
+    }
+    assert(panel.commands == 0);
+    panel.reportedDFRStep = nil;
+    panel.nativeStep = 2;
+    panel.coefficient = 184; // 146.7 * 0.184 = 26.9928 nits.
+    [engine sample];
+    assert(panel.modeledOutput >= 60000 && panel.commands > 0);
 }
 
 // Input and output HID curve elements hold twelve little-endian words, even
@@ -360,16 +526,55 @@ static void testIgnoredCurve(NSString *dir) {
     assert([engine restore:nil] && panel.mode == 2);
 }
 
+static void testFloorMatrix(NSString *dir) {
+    unsigned total=0;
+    for (NSNumber *floor in @[@12,@60,@120,@357]) {
+        NSString *path=[dir stringByAppendingPathComponent:floor.stringValue];
+        IntegrationEngine *installer=[[IntegrationEngine alloc] initWithStateDirectory:path];
+        assert([installer saveFloor:floor.integerValue error:nil]);
+        for (uint8_t step=1; step<=4; ++step)
+        for (NSNumber *factor in @[@0,@1,@100,@184,@350,@999,@1000])
+        for (NSNumber *level in @[@12000,@27000,@59999,@60000,@146700,@357000])
+        for (NSNumber *zeroHost in @[@NO,@YES]) { @autoreleasepool {
+            IntegrationEngine *engine=[[IntegrationEngine alloc] initWithStateDirectory:path];
+            assert(engine.savedFloor==floor.integerValue);
+            SimulatedPanel *panel=engine.panel;
+            panel.nativeStep=step;
+            panel.reportedDFRStep=zeroHost.boolValue ? @0 : nil;
+            panel.coefficient=factor.unsignedIntValue;
+            panel.nominal=level.unsignedIntValue;
+            uint32_t before=panel.modeledOutput;
+            BOOL ok=[engine tick:nil];
+            if (step==4 || !factor.intValue) {
+                assert(!panel.commands && !engine.intelDiagnostics[@"estimatedMilliNits"]);
+            } else {
+                assert(ok && panel.modeledOutput>=floor.unsignedIntValue*1000);
+                assert(panel.modeledOutput>=before);
+                assert([engine.intelDiagnostics[@"floorStatus"] isEqual:@"verified"]);
+            }
+            total++;
+        }}
+    }
+    assert(total==1344);
+    printf("%u simulated Intel brightness combinations passed.\n",total);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     assert(argc == 2);
     NSString *dir = @(argv[1]);
     testDimmingStages([dir stringByAppendingPathComponent:@"idle"]);
+    testZeroDFRStep([dir stringByAppendingPathComponent:@"zero-dfr"]);
+    testHIDOnly([dir stringByAppendingPathComponent:@"hid-only"]);
+    testPowerLossDuringPreview([dir stringByAppendingPathComponent:@"preview-power-loss"]);
+    testPreviewExpiration([dir stringByAppendingPathComponent:@"preview-expiry"]);
+    testDimRetryAfterTransition([dir stringByAppendingPathComponent:@"dim-retry"]);
     testAmbientCurve([dir stringByAppendingPathComponent:@"ambient"]);
     testRestoreOwnership([dir stringByAppendingPathComponent:@"ownership"]);
     testInterruptedFirstSave([dir stringByAppendingPathComponent:@"interrupt"]);
     testOldManualClamp([dir stringByAppendingPathComponent:@"upgrade"]);
     testReadOnlyCurve([dir stringByAppendingPathComponent:@"immutable"]);
     testIgnoredCurve([dir stringByAppendingPathComponent:@"ignored"]);
+    testFloorMatrix([dir stringByAppendingPathComponent:@"matrix"]);
     puts("Intel HID and DFR integration passed for automatic curves, dimming, wake, upgrade and rollback.");
     return 0;
 } }

@@ -97,7 +97,7 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
             // Probe with GET only. Enumeration can include a stale service
             // during wake. Do not pick by count or by NSSet iteration order.
             _device = candidate; // borrowed from devices during the read
-            BOOL valid = [self readReports] && _powerStep >= 1 && _attenuationPermille >= 0;
+            BOOL valid = [self readReports];
             _device = NULL;
             if (valid && !selected) {
                 selected = item;
@@ -163,22 +163,24 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
     _automatic = m[3] == TBAutomaticMode;
     return YES;
 }
-- (void)readNativePower {
+- (BOOL)readNativePower {
     _powerStep = -1;
     _attenuationPermille = -1;
     NSData *data = [self report:TBPowerReport length:TBPowerLength];
-    if (data.length != TBPowerLength) return;
+    if (data.length != TBPowerLength) return NO;
     const uint8_t *p = data.bytes;
-    if (p[0] != TBPowerReport || p[2] < 1 || p[2] > 4) return;
-    _powerStep = p[2];
+    if (p[0] != TBPowerReport || p[2] < 1 || p[2] > 4) return NO;
     uint32_t factor = littleEndianWord(p + 7);
-    if (factor <= 1000) _attenuationPermille = factor;
+    if (factor > 1000) return NO;
+    _powerStep = p[2];
+    _attenuationPermille = factor;
+    return YES;
 }
 - (BOOL)readReports {
     _readError = kIOReturnSuccess;
     NSData *mode = [self modeReport];
-    [self readNativePower];
-    return mode && [self applyReadings:mode];
+    // Validate report 1 on every poll, including devices selected before sleep.
+    return [self readNativePower] && mode && [self applyReadings:mode];
 }
 - (BOOL)refresh:(NSError **)error {
     if (![self connect:error]) return NO;
@@ -190,22 +192,53 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
     return NO;
 }
 
+// A zero factor is a valid observation during sleep, even if the step is still
+// active. Only positive attenuation permits SET or confirms a completed write.
+- (BOOL)hasActivePower {
+    return self.powerStep == 1 && self.attenuationPermille > 0 && self.attenuationPermille <= 1000;
+}
+- (BOOL)checkActivePower {
+    if (![self readNativePower]) {
+        [self disconnect];
+        return NO;
+    }
+    return [self hasActivePower];
+}
+
+- (BOOL)adjustFactor:(NSInteger)factor step:(NSInteger)step expected:(NSInteger)prior error:(NSError **)error {
+    // Limit this fallback to the known 11-byte selector-5 layout. The host
+    // can blank the bar between polls, so compare a fresh report before SET.
+    if (step<1 || step>3 || prior<1 || prior>1000 || factor<1 || factor>1000 ||
+        self.powerStep!=step || self.attenuationPermille!=prior)
+        return failed(error,@"触控栏的调光状态已变化。");
+    NSData *before=[self report:TBPowerReport length:TBPowerLength];
+    const uint8_t *p=before.bytes;
+    if (before.length!=TBPowerLength || p[0]!=TBPowerReport || p[1]!=5 ||
+        p[2]!=step || littleEndianWord(p+7)!=prior)
+        return failed(error,@"未确认兼容的 Intel 触控栏调光报告。");
+    uint8_t bytes[TBPowerLength]={TBPowerReport,5,(uint8_t)step};
+    uint32_t word=CFSwapInt32HostToLittle((uint32_t)factor);
+    memcpy(bytes+7,&word,sizeof(word));
+    BOOL accepted=[self sendReport:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    if (![self refresh:error]) return NO;
+    return (accepted && self.powerStep==step && self.attenuationPermille==factor) ||
+        failed(error,@"Intel 触控栏未确认调光系数。");
+}
+
 - (BOOL)changeMode:(uint8_t)mode {
     NSMutableData *data = [[self modeReport] mutableCopy];
     if (!data) return NO;
     uint8_t *p = data.mutableBytes;
     if (p[3] == mode) return YES;
-    [self readNativePower];
-    if (_powerStep != 1) return NO;
+    if (![self checkActivePower]) return NO;
     p[3] = mode;
     if (![self sendReport:data]) return NO;
     NSData *verified = [self modeReport];
-    return verified && ((const uint8_t *)verified.bytes)[3] == mode;
+    return verified && ((const uint8_t *)verified.bytes)[3] == mode && [self checkActivePower];
 }
 
 - (BOOL)writeLevel:(uint32_t)milliNits {
-    [self readNativePower];
-    if (_powerStep != 1) return NO;
+    if (![self checkActivePower]) return NO;
     // Feature 3 GET reports selector 3; SET requires selector 2 and absolute milli-nits.
     uint8_t bytes[TBLevelLength] = {TBLevelReport, TBAbsoluteLevel};
     uint32_t encoded = CFSwapInt32HostToLittle(milliNits);
@@ -214,7 +247,7 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
 }
 - (BOOL)setManualMilliNits:(uint32_t)target error:(NSError **)error {
     if (![self refresh:error]) return NO;
-    if (_powerStep != 1)
+    if (![self hasActivePower])
         return failed(error, @"请先轻触触控板唤亮 Touch Bar，再调整亮度。");
     if (target < _minimumMilliNits || target > _maximumMilliNits)
         return failed(error, @"亮度超出当前 Intel Touch Bar 的范围。");
@@ -222,26 +255,26 @@ static uint32_t littleEndianWord(const uint8_t *bytes) {
     BOOL wasAutomatic = _automatic;
     if (!wasAutomatic && previous == target) return YES;
     if ([self changeMode:TBManualMode] && [self writeLevel:target] &&
-        [self refresh:nil] && _powerStep == 1 && !_automatic && llabs((int64_t)_currentMilliNits - target) <= maxReadbackError)
+        [self refresh:nil] && [self hasActivePower] && !_automatic && llabs((int64_t)_currentMilliNits - target) <= maxReadbackError)
         return YES;
 
     // A failed SET or readback may already have changed the hardware. Restore the prior
     // manual setpoint, or give the automatic controller ownership again. The engine also
     // keeps its original snapshot on disk if the device is temporarily disconnected.
-    BOOL restored = [self refresh:nil] && _powerStep == 1;
+    BOOL restored = [self hasActivePower] && [self refresh:nil] && [self hasActivePower];
     if (restored && wasAutomatic) restored = [self changeMode:TBAutomaticMode];
     if (restored && !wasAutomatic) restored = [self changeMode:TBManualMode] && [self writeLevel:previous];
-    if (restored) restored = [self refresh:nil] && _automatic == wasAutomatic &&
+    if (restored) restored = [self refresh:nil] && [self hasActivePower] && _automatic == wasAutomatic &&
         (wasAutomatic || llabs((int64_t)_currentMilliNits - previous) <= maxReadbackError);
     return failed(error, restored ? @"Intel Touch Bar 未确认目标亮度，已恢复之前的设置。" :
                                      @"Intel Touch Bar 未确认目标亮度，暂时无法确认恢复结果。");
 }
 - (BOOL)setAutomatic:(NSError **)error {
     if (![self refresh:error]) return NO;
-    if (_powerStep != 1)
+    if (![self hasActivePower])
         return failed(error, @"请先唤亮 Touch Bar，再恢复自动亮度。");
     if (_automatic) return YES;
-    if ([self changeMode:TBAutomaticMode] && [self refresh:nil] && _powerStep == 1 && _automatic) return YES;
+    if ([self changeMode:TBAutomaticMode] && [self refresh:nil] && [self hasActivePower] && _automatic) return YES;
     [self disconnect];
     return failed(error, @"Intel Touch Bar 尚未确认自动亮度模式。");
 }
@@ -361,8 +394,7 @@ static BOOL hasCurveVectors(NSData *report, NSDictionary *curve) {
     // output-element transaction may synthesize defaults for unspecified fields.
     [report replaceBytesInRange:NSMakeRange(TBModeLength - TBVectorLength, TBVectorLength)
                       withBytes:[desired[@"luminance"] bytes]];
-    [self readNativePower];
-    if (self.powerStep != 1) return NO;
+    if (![self checkActivePower]) return NO;
     [self sendReport:report];
     // The device can commit before returning an I/O error. Verify the complete
     // report, including fields this operation must leave intact.
@@ -371,7 +403,7 @@ static BOOL hasCurveVectors(NSData *report, NSDictionary *curve) {
 
 - (BOOL)replaceAutomaticCurve:(NSDictionary *)expected withCurve:(NSDictionary *)desired error:(NSError **)error {
     if (![self refresh:error]) return NO;
-    if (self.powerStep != 1) return failed(error, @"触控栏正在调暗或息屏，已推迟自动亮度设置。");
+    if (![self hasActivePower]) return failed(error, @"触控栏正在调暗或息屏，已推迟自动亮度设置。");
     if (![self validDeviceCurve:expected] || ![self validDeviceCurve:desired])
         return failed(error, @"此设备的自动亮度曲线暂不可用。");
     for (NSString *key in @[@"type", @"count", @"periodMilliSeconds", @"illuminance"]) {
@@ -384,7 +416,8 @@ static BOOL hasCurveVectors(NSData *report, NSDictionary *curve) {
     if ([expected isEqual:desired]) return YES;
     // Readback is authoritative even if the caller lost the acknowledgement. On
     // disagreement, the engine retains its journal for reconciliation on a fresh sample.
-    return ([self writeDeviceCurve:desired replacing:expected] && [[self automaticCurve] isEqual:desired]) ||
+    return ([self writeDeviceCurve:desired replacing:expected] && [[self automaticCurve] isEqual:desired] &&
+            [self checkActivePower]) ||
            failed(error, @"设备暂未确认新的自动亮度曲线。");
 }
 @end

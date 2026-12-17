@@ -11,6 +11,7 @@
 @property IOReturn openResult, readResult;
 @property NSUInteger opens, closes, reads;
 @property CFIndex badReport;
+@property BOOL shortPower, badFactor;
 @end
 @implementation FakeCollection
 @end
@@ -99,6 +100,8 @@ IOReturn IOHIDDeviceGetReport(IOHIDDeviceRef device, IOHIDReportType type, CFInd
     *length = required;
     memcpy(report, reportID == 1 ? power : reportID == 3 ? level : mode, required);
     if (reportID == item.badReport) report[0] = 0;
+    if (reportID == 1 && item.shortPower) *length = 0;
+    if (reportID == 1 && item.badFactor) report[7] = 0xe9; // 1001 permille
     item.reads |= 1u << reportID;
     return kIOReturnSuccess;
 }
@@ -241,6 +244,27 @@ static void testReconnect(void) {
     assert([hid refresh:nil] && hid.currentMilliNits == 114000 && replacement.opened);
 }
 
+static void testStalePowerReport(void) {
+    // A stale service can still answer reports 3 and 4 with plausible values.
+    // Invalid power data must release its handle so the next poll can rediscover.
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        FakeCollection *old = collection(0xff12, 1), *replacement = collection(0xff12, 1);
+        candidates = @[old];
+        TBIntelHID *hid = [TBIntelHID new];
+        assert([hid refresh:nil] && old.opened);
+        old.badReport = fault == 0 ? 1 : 0;
+        old.shortPower = fault == 1;
+        old.badFactor = fault == 2;
+        replacement.milliNits = 96000;
+        candidates = @[replacement];
+        expectFailure(hid, YES);
+        assert(!old.opened && old.closes == 1 && !replacement.opened);
+        assert([hid refresh:nil] && replacement.opened && hid.currentMilliNits == 96000);
+        hid = nil;
+        assert(!replacement.opened && replacement.closes == 1);
+    }
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     assert(argc == 2);
     testModelRouting(@(argv[1]));
@@ -249,5 +273,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     testAmbiguous();
     testAccessErrors();
     testReconnect();
+    testStalePowerReport();
     puts("Intel T2 HID discovery, selection, error handling and reconnection tests passed.");
 } }

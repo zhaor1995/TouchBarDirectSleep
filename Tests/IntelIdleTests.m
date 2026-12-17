@@ -56,6 +56,7 @@
     return _device;
 }
 - (NSInteger)intelSystemDimmingStep { return self.systemStep; }
+- (BOOL)canSetIntelCoefficient { return YES; }
 - (BOOL)canWakePanel { return !self.screenUnavailable; }
 - (BOOL)intelSessionAllowsCorrection { return !self.inactiveOrLocked; }
 - (double)uptime { return self.clock; }
@@ -132,7 +133,7 @@ static void testFallback(NSString *directory) {
 }
 
 static void testOffAndGuards(NSString *directory) {
-    for (NSArray *row in @[@[@4,@2,@100], @[@2,@4,@100], @[@4,@4,@0], @[@2,@(-1),@100],
+    for (NSArray *row in @[@[@4,@2,@100], @[@2,@4,@100], @[@4,@4,@0], @[@2,@(-2),@100],
                            @[@(-1),@1,@200], @[@1,@1,@0], @[@3,@3,@(-1)]]) {
         IdleEngine *e=fixture(directory,YES);
         e.device.nativeStep=[row[0] integerValue];
@@ -162,7 +163,8 @@ static void testOffAndGuards(NSString *directory) {
     e.device.nativeStep=e.systemStep=2;
     e.device.factor=100;
     [e sample];
-    assert(!e.dimCorrections && e.device.writes==writes);
+    assert(!e.previewing && e.dimCorrections==1 && e.device.writes==writes);
+    assert([e.intelDiagnostics[@"floorStatus"] isEqual:@"verified"]);
     for (NSInteger turnOff=2; turnOff<=3; turnOff++) {
         e=fixture(directory,YES);
         e.device.nativeStep=e.systemStep=2;

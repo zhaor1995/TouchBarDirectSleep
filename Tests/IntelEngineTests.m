@@ -130,7 +130,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(![e restore:nil] && hid.writes==writes);
     for (hid.step=2; hid.step<=4; hid.step++) {
         e.clock+=60;
-        assert([e tick:nil] && e.dimmingStep==hid.step && hid.writes==writes);
+        // This stub has no dim-step actuator and its base is only 42 nits.
+        // An interrupted preview cannot be reported as protected until wake.
+        BOOL ok=[e tick:nil];
+        assert(ok==(hid.step==4) && e.dimmingStep==hid.step && hid.writes==writes);
+        if (hid.step!=4) assert([e.intelDiagnostics[@"floorStatus"] isEqual:@"below"]);
         assert(![e previewNits:100 error:nil] && hid.writes==writes);
     }
     hid.step=1;

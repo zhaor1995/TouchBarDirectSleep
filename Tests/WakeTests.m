@@ -481,12 +481,87 @@ static void testBlackHoldBoundaries(NSString *directory) {
     engine.panelStub.nits = 12;
     engine.wakeAllowed = YES;
     runFor(engine, 5);
-    assert(engine.panelStub.coefficientRequests == 1 && engine.wakeRequests == 0);
+    assert(engine.panelStub.coefficientRequests == 2 && engine.wakeRequests == 0);
+    assert(engine.panelStub.power==1 && engine.panelStub.nits>=engine.savedFloor);
+    engine.panelStub.step=0;
+    engine.panelStub.power=0;
+    engine.panelStub.nits=12;
     engine.rendererBlank = NO;
     engine.respondsToWake = NO;
     engine.idle = 0.01; // A single user input is enough to allow all three wake retries.
     runFor(engine, 7);
     assert(engine.wakeRequests == 3 && engine.panelStub.power == 0);
+}
+
+static void testUpgradeWhileOff(NSString *directory) {
+    TestEngine *engine=fixture(directory);
+    [engine setValue:@{@"floor":@180} forKey:@"state"];
+    engine.level=(117.0-12)/345;
+    engine.limit=0;
+    nativeOff(engine);
+    engine.wakeAllowed=NO;
+    runFor(engine,2);
+    assert(!engine.limit && engine.panelStub.power==0);
+    engine.wakeAllowed=YES;
+    runFor(engine,2);
+    assert(engine.configuredMinimumNits.integerValue==180 && engine.panelStub.baseNits==180);
+    assert(engine.panelStub.power==0 && engine.panelStub.nits==12 && !engine.wakeRequests);
+    assert(engine.panelStub.coefficientRequests==0 && !engine.panelStub.offRequests);
+    engine.idle=0.05;
+    engine.rendererBlank=NO;
+    engine.respondsToWake=YES;
+    runFor(engine,2);
+    assert(engine.panelStub.power==1 && engine.panelStub.nits>=180);
+    assert([engine restore:nil] && engine.panelStub.baseNits==117 && engine.limit==0);
+}
+
+static void testStaleIdlePower(NSString *directory) {
+    TestEngine *engine=blackHoldPanel(directory);
+    nativeOff(engine);
+    engine.panelStub.step=0;
+    engine.panelStub.ignoreCoefficient=YES;
+    runFor(engine,10);
+    assert(engine.panelStub.coefficientRequests==3 && !engine.wakeRequests);
+    // A whole night of short remote interactions must not reset the budget
+    // or cause an unpowered panel to be reported as successfully protected.
+    for (unsigned i=0; i<120; ++i) {
+        engine.idle=0.1;
+        runFor(engine,30);
+        NSError *error=nil;
+        assert(![engine tick:&error] && error);
+    }
+    assert(engine.panelStub.coefficientRequests==3 && !engine.wakeRequests);
+    engine.rendererBlank=NO;
+    engine.respondsToWake=YES;
+    engine.idle=0.1;
+    runFor(engine,2);
+    assert(engine.panelStub.power==1 && engine.panelStub.nits>=engine.savedFloor);
+}
+
+static void testPreemptiveCompensation(NSString *directory) {
+    TestEngine *engine=blackHoldPanel(directory);
+    engine.idle=60;
+    engine.panelStub.step=2;
+    engine.panelStub.factor=0.15;
+    // The driver still reports the last bright sample at the start of a fade.
+    engine.panelStub.nits=180;
+    runFor(engine,0.2);
+    assert(engine.panelStub.coefficientRequests==1 && engine.panelStub.factor==1);
+    runFor(engine,10);
+    assert(engine.panelStub.coefficientRequests==1 && engine.panelStub.nits>=180);
+}
+
+static void testExpiredPreview(NSString *directory) {
+    TestEngine *engine=protectedPanel(directory);
+    assert([engine previewNits:27 error:nil]);
+    runFor(engine,32);
+    assert(!engine.previewing && engine.panelStub.nits>=180);
+    assert([engine previewNits:27 error:nil]);
+    [engine suspendForSleep];
+    assert(!engine.previewing && engine.panelStub.nits==27);
+    engine.idle=0;
+    runFor(engine,2);
+    assert(engine.panelStub.nits>=180);
 }
 
 static void testBlackHoldIgnored(NSString *directory) {
@@ -537,6 +612,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     testBlackHoldRelease(directory);
     testBlackHoldBoundaries(directory);
     testBlackHoldIgnored(directory);
+    testStaleIdlePower(directory);
+    testUpgradeWhileOff(directory);
+    testPreemptiveCompensation(directory);
+    testExpiredPreview(directory);
     puts("Touch Bar sleep and wake regressions passed.");
     return 0;
 } }

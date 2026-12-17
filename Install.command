@@ -68,6 +68,15 @@ register_and_show() {
     fi
 }
 ident() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null; }
+probe_source() {
+    local result=0
+    "$sourceExe" --install-probe || result=$?
+    if (( result == 75 )); then
+        print '终端暂时无法确认 Intel 触控栏，将由安装后的后台助手重新检查。'
+        return 0
+    fi
+    return "$result"
+}
 
 (( EUID != 0 )) || die '请在自己的 Mac 桌面账户中双击安装。'
 /bin/launchctl print "$domain" >/dev/null 2>&1 || die '请登录桌面后再安装。'
@@ -106,9 +115,12 @@ if [[ -e "$agent" ]]; then
     [[ "$prior" == "$personalApp/$relativeExe" || "$prior" == "$sharedApp/$relativeExe" || "$prior" == "$support/direct-sleep" ]] || die '检测到其他程序占用同名启动项。'
 fi
 if [[ "$prior" == "$exe" ]] && [[ -d "$app" ]] && /usr/bin/diff -qr "$sourceApp" "$app" >/dev/null && running "$exe"; then
-    register_and_show || die '未能打开已安装的应用。'
-    print '当前版本正在运行，已打开亮度面板。'
-    exit 0
+    if "$exe" --confirm-install; then
+        register_and_show || die '未能打开已安装的应用。'
+        print '当前版本正在运行，已打开亮度面板。'
+        exit 0
+    fi
+    print '当前后台助手没有确认设备连接，正在重新连接。'
 fi
 # An installed agent can hold the same HID interface the probe needs. Only
 # defer the probe when rollback can restart a known, installed agent.
@@ -117,7 +129,7 @@ if (( wasLoaded )) && [[ -x "$prior" && "$prior" == */"$relativeExe" ]] &&
     [[ "$(ident "${prior%/$relativeExe}")" == "$label.app" ]]; then
     deferCheck=1
 else
-    "$sourceExe" --check || die '无法使用这台 Mac 的触控栏亮度接口，安装已停止。'
+    probe_source || die '无法使用这台 Mac 的触控栏亮度接口，安装已停止。'
 fi
 scratch=$(/usr/bin/mktemp -d "$apps/.touchbar-upgrade.XXXXXXXX")
 /usr/bin/ditto "$sourceApp" "$scratch/$name"
@@ -195,7 +207,7 @@ if (( wasLoaded )); then
 fi
 "$sourceExe" --stop || die '原有亮度助手未能退出。'
 if (( deferCheck )); then
-    "$sourceExe" --check || die '新版未能连接触控栏，已保留旧版和亮度设置。'
+    probe_source || die '新版未能连接触控栏，已保留旧版和亮度设置。'
 fi
 [[ ! -f "$support/BrightnessState.plist" ]] || /bin/cp -p "$support/BrightnessState.plist" "$scratch/old.state"
 snapshot=1

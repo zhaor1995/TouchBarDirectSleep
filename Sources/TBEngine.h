@@ -19,7 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL watchingIdleTransition;
 - (BOOL)setBlackHoldEnabled:(BOOL)enabled error:(NSError *_Nullable *_Nullable)error;
 - (void)clearBlackHold; // Drop stale ownership at sleep/session boundaries, without hardware I/O.
+- (void)suspendForSleep;
 - (NSDictionary *)intelDiagnostics; // Latest device reports from refresh:, no hardware writes.
+- (nullable NSNumber *)configuredMinimumNits;
 - (BOOL)checkCompatibility:(NSError *_Nullable *_Nullable)error; // Read-only installer probe.
 - (BOOL)refresh:(NSError *_Nullable *_Nullable)error;
 - (BOOL)previewNits:(NSInteger)nits error:(NSError *_Nullable *_Nullable)error;

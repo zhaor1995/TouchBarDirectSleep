@@ -13,6 +13,8 @@
 @property (nonatomic) NSUInteger levelWrites, modeWrites;
 @property (nonatomic) BOOL ignoreNextLevel, failAfterNextLevel, ignoreNextMode;
 @property (nonatomic) BOOL sleepAfterNextMode, sleepAfterFailedLevel;
+@property (nonatomic) NSUInteger readsUntilZeroFactor;
+@property (nonatomic) uint8_t zeroFactorAfterWrite;
 @property (nonatomic) int roundingError;
 @end
 
@@ -45,10 +47,13 @@ static NSMutableData *makeReport(uint8_t reportID, NSUInteger size) {
 - (BOOL)connect:(NSError **)error { (void)error; return YES; }
 - (NSData *)report:(uint8_t)reportID length:(NSUInteger)length {
     (void)length;
+    if (reportID == 1 && self.readsUntilZeroFactor && --self.readsUntilZeroFactor == 0)
+        store32(self.reports[@1].mutableBytes, 7, 0);
     return [self.reports[@(reportID)] copy];
 }
 - (BOOL)sendReport:(NSData *)data {
     const uint8_t *p = data.bytes;
+    if (p[0] == self.zeroFactorAfterWrite) store32(self.reports[@1].mutableBytes, 7, 0);
     if (p[0] == 4) {
         assert(data.length == 116 && p[60] == 0xa5);
         self.modeWrites++;
@@ -92,12 +97,13 @@ static void testParsingAndSleep(void) {
     assert(![hid refresh:nil]); // Active step plus impossible active setpoint.
     store32(hid.reports[@3].mutableBytes, 2, 137250);
     store32(hid.reports[@1].mutableBytes, 7, UINT32_MAX);
-    assert([hid refresh:nil] && hid.powerStep == 1 && hid.attenuationPermille == -1);
+    assert(![hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
     [hid.reports[@1] setLength:10];
-    assert([hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
+    assert(![hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
     [hid.reports removeObjectForKey:@1];
-    assert([hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
+    assert(![hid refresh:nil] && hid.powerStep == -1 && hid.attenuationPermille == -1);
     assert(![hid setManualMilliNits:120000 error:nil] && ![hid setAutomatic:nil]);
+    hid = [FixtureHID new];
     [hid.reports[@3] setLength:13];
     assert(![hid refresh:nil]);
     assert(!hid.modeWrites && !hid.levelWrites);
@@ -113,6 +119,30 @@ static void testParsingAndSleep(void) {
         }
         assert(![hid setManualMilliNits:120000 error:nil] && !hid.modeWrites && !hid.levelWrites);
     }
+}
+
+static void testZeroFactorGuards(void) {
+    // The step may lag behind the factor. Test both sides of the mode and
+    // level transactions, including rollback when the panel just went dark.
+    for (uint8_t mode = 1; mode <= 2; ++mode) {
+        FixtureHID *hid = [FixtureHID new];
+        ((uint8_t *)hid.reports[@4].mutableBytes)[3] = mode;
+        hid.readsUntilZeroFactor = 2; // after the initial refresh, before SET
+        assert(![hid setManualMilliNits:90000 error:nil]);
+        assert(!hid.modeWrites && !hid.levelWrites && hid.powerStep == 1 && hid.attenuationPermille == 0);
+        assert([hid refresh:nil] && ![hid setAutomatic:nil] && !hid.modeWrites);
+    }
+    for (NSNumber *reportID in @[@4, @3]) {
+        FixtureHID *hid = [FixtureHID new];
+        hid.zeroFactorAfterWrite = reportID.unsignedCharValue;
+        assert(![hid setManualMilliNits:90000 error:nil]);
+        assert(hid.modeWrites == 1 && hid.levelWrites == (reportID.intValue == 3 ? 1u : 0u));
+        assert(hid.powerStep == 1 && hid.attenuationPermille == 0);
+    }
+    FixtureHID *hid = [FixtureHID new];
+    ((uint8_t *)hid.reports[@4].mutableBytes)[3] = 1;
+    hid.zeroFactorAfterWrite = 4;
+    assert(![hid setAutomatic:nil] && hid.modeWrites == 1 && !hid.levelWrites);
 }
 
 static void testOwnershipAndRecovery(void) {
@@ -149,6 +179,7 @@ static void testOwnershipAndRecovery(void) {
 int main(void) {
     @autoreleasepool {
         testParsingAndSleep();
+        testZeroFactorGuards();
         testOwnershipAndRecovery();
         puts("Intel HID protocol tests passed.");
     }

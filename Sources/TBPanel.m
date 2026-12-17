@@ -241,7 +241,8 @@ static NSString *Nits(NSNumber *number) {
               candidate:(NSInteger)candidate
              savedFloor:(NSNumber *)savedFloor
                 current:(NSNumber *)current
-             nativeIdle:(BOOL)nativeIdle {
+             nativeIdle:(BOOL)nativeIdle
+               activate:(BOOL)activate {
     if (!self.window) [self buildWindowWithNativeIdle:nativeIdle];
     if (!self.sessionActive) {
         self.slider.minValue = minimum;
@@ -258,9 +259,20 @@ static NSString *Nits(NSNumber *number) {
         [self fitWindow];
     }
     [self updateCurrent:current];
+    if (!activate) {
+        [self.window orderBack:nil];
+        return;
+    }
     [NSApp activateIgnoringOtherApps:YES];
     [self.window deminiaturize:nil];
     [self.window makeKeyAndOrderFront:nil];
+}
+
+- (void)endPreview {
+    if (!self.previewed) return;
+    self.previewed = nil;
+    if (self.sessionActive && self.errorLabel.isHidden)
+        [self showError:@"预览已结束。拖动滑块可重新预览。"];
 }
 
 - (void)updateCurrent:(NSNumber *)current {

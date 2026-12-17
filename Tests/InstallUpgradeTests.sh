@@ -65,10 +65,16 @@ cat > "$source/TouchBarControl" <<'EOF'
 set -eu
 printf '%s %s\n' "$(cat "${0%/*}/version")" "$1" >> "$FIXTURE/events"
 case "$1" in
-    --check) [ ! -f "$FIXTURE/held" ] && [ "$FAIL_AT" != check ] ;;
+    --install-probe)
+        [ ! -f "$FIXTURE/held" ] || exit 1
+        case "$FAIL_AT" in
+            check) exit 1 ;;
+            terminal|both) exit 75 ;;
+        esac
+        ;;
     --stop) [ ! -f "$FIXTURE/running" ] && rm -f "$FIXTURE/held" ;;
     --agent) touch "$FIXTURE/held" ;;
-    --confirm-install) [ "$(cat "$FIXTURE/running")" = "$0" ] && [ "$FAIL_AT" != confirm ] ;;
+    --confirm-install) [ "$(cat "$FIXTURE/running")" = "$0" ] && [ "$FAIL_AT" != confirm ] && [ "$FAIL_AT" != both ] ;;
     --restore) echo changed > "$HOME/Library/Application Support/TouchBarDirectSleep/BrightnessState.plist" ;;
     --show) [ "$(cat "$FIXTURE/running")" = "$0" ] ;;
     *) exit 1 ;;
@@ -89,9 +95,9 @@ install_case() {
 }
 
 echo old > "$source/version"
-install_case check failure 'old --check'
+install_case check failure 'old --install-probe'
 [ ! -e "$work/apps/$name" ] && [ ! -e "$agent" ] && [ ! -e "$work/running" ] || exit 1
-install_case none success 'old --check
+install_case none success 'old --install-probe
 old --stop
 old --agent
 old --confirm-install
@@ -110,13 +116,14 @@ assert_rolled_back() {
 echo new > "$source/version"
 install_case check failure 'bootout
 new --stop
-new --check
+new --install-probe
 old --agent'
 assert_rolled_back
 
-install_case confirm failure 'bootout
+for outcome in confirm both; do
+install_case "$outcome" failure 'bootout
 new --stop
-new --check
+new --install-probe
 new --agent
 new --confirm-install
 bootout
@@ -124,15 +131,30 @@ new --stop
 new --restore
 old --agent'
 assert_rolled_back
+done
 
-install_case none success 'bootout
+# A denied Terminal probe must still pass the installed agent's own check.
+install_case terminal success 'bootout
 new --stop
-new --check
+new --install-probe
 new --agent
 new --confirm-install
 new --show'
 cmp "$work/calibration" "$state"
 [ "$(cat "$target/version")" = new ]
-# A live, byte-identical installation must be reused without another probe.
-install_case check success 'new --show'
+# A byte-identical installation reuses its handle only after the agent confirms it.
+install_case check success 'new --confirm-install
+new --show'
+install_case confirm failure 'new --confirm-install
+bootout
+new --stop
+new --install-probe
+new --agent
+new --confirm-install
+bootout
+new --stop
+new --restore
+new --agent'
+cmp "$work/calibration" "$state"
+[ "$(cat "$target/version")" = new ]
 echo 'Installer probe ordering, rollback, upgrade and reuse tests passed.'

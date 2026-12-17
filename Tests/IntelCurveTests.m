@@ -6,22 +6,33 @@
 @property(nonatomic, copy) NSDictionary *curve;
 @property(nonatomic) NSUInteger writes;
 @property(nonatomic) NSInteger step;
+@property(nonatomic) uint32_t factor;
+@property(nonatomic) BOOL zeroBeforeCurveWrite, zeroAfterCurveWrite;
 @property(nonatomic) BOOL ignoreWrite, loseAcknowledgement;
 @property(nonatomic) BOOL firmwareChangedMode;
 @end
 
 @implementation CurveDevice
-- (BOOL)refresh:(NSError **)error { (void)error; return YES; }
-- (NSInteger)powerStep { return self.step; }
+- (BOOL)connect:(NSError **)error { (void)error; return YES; }
 - (uint32_t)minimumMilliNits { return 11900; }
 - (uint32_t)maximumMilliNits { return 357100; }
-- (NSDictionary *)readDeviceCurve { return self.curve; }
+- (NSDictionary *)readDeviceCurve {
+    if (self.zeroBeforeCurveWrite) self.factor = 0;
+    return self.curve;
+}
 - (NSData *)report:(uint8_t)reportID length:(NSUInteger)length {
     if (reportID == 1) {
         uint8_t p[11] = {1, 5, (uint8_t)self.step};
+        uint32_t factor = CFSwapInt32HostToLittle(self.factor);
+        memcpy(p + 7, &factor, sizeof(factor));
         return [NSData dataWithBytes:p length:sizeof(p)];
     }
+    if (reportID == 3) {
+        uint8_t level[14] = {3, 3, 0xc0, 0xd4, 1}; // 120000 milli-nits.
+        return [NSData dataWithBytes:level length:sizeof(level)];
+    }
     assert(reportID == 4 && length == 116);
+    if ([self.curve[@"illuminance"] length] != 48 || [self.curve[@"luminance"] length] != 48) return nil;
     NSMutableData *r = [NSMutableData dataWithLength:116];
     uint8_t prefix[20] = {4,1,0,2,0x7c,0x2e,0,0,0xec,0x72,0x05,0,1,0,3,0,0x4a,0x01,0,0};
     if (self.firmwareChangedMode) prefix[3] = 1;
@@ -39,6 +50,7 @@
         curve[@"luminance"] = [report subdataWithRange:NSMakeRange(68,48)];
         self.curve = curve;
     }
+    if (self.zeroAfterCurveWrite) self.factor = 0;
     return !self.loseAcknowledgement;
 }
 @end
@@ -53,6 +65,7 @@ int main(void) {
     @autoreleasepool {
         CurveDevice *hid = [CurveDevice new];
         hid.step = 1;
+        hid.factor = 1000;
         NSDictionary *original = @{@"type":@1, @"count":@3, @"periodMilliSeconds":@330,
                                   @"illuminance":vector(0, 250000, 12000000),
                                   @"luminance":vector(12500, 59999, 310000)};
@@ -95,6 +108,14 @@ int main(void) {
         ((uint8_t *)levels.mutableBytes)[47] ^= 1;
         differentTail[@"luminance"] = levels;
         assert(![hid replaceAutomaticCurve:original withCurve:differentTail error:nil] && hid.writes == 3);
+        hid.ignoreWrite = hid.loseAcknowledgement = NO;
+        hid.zeroBeforeCurveWrite = YES;
+        assert(![hid replaceAutomaticCurve:original withCurve:bounded error:nil] && hid.writes == 3);
+        hid.zeroBeforeCurveWrite = NO;
+        hid.factor = 1000;
+        hid.zeroAfterCurveWrite = YES;
+        assert(![hid replaceAutomaticCurve:original withCurve:bounded error:nil] && hid.writes == 4);
+        assert([hid.curve isEqual:bounded] && hid.attenuationPermille == 0);
         puts("Intel automatic curve tests passed");
     }
     return 0;

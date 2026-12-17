@@ -14,4 +14,5 @@ for suite in Tests/*Tests.m; do
         -framework IOKit "$@" "$suite" -o "$work/$name/tests"
     "$work/$name/tests" "$work/$name"
 done
+sh Tests/IntelStartupE2E.sh
 sh Tests/InstallUpgradeTests.sh

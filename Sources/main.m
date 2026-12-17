@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <IOKit/IOReturn.h>
 #import <signal.h>
 #import <sys/file.h>
 #import <unistd.h>
@@ -44,6 +45,13 @@ static BOOL intelRetryable(NSError *error) {
     return [error.userInfo[@"TBIntelRetryable"] boolValue];
 }
 
+// Only the installed agent can settle a context-dependent HID failure.
+// Unsupported models, ambiguous devices and damaged settings remain fatal.
+static BOOL canDeferToIntelAgent(NSError *error) {
+    if (![error.domain isEqual:@"TouchBarIntelHID"]) return NO;
+    return intelRetryable(error) || error.code==kIOReturnNotPermitted || error.code==kIOReturnNotPrivileged;
+}
+
 // Only the command-line installer waits here. The GUI already polls the engine.
 static BOOL checkForInstaller(TBEngine *engine, NSError **error) {
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 3.0;
@@ -66,8 +74,10 @@ static BOOL confirmIntelAgent(NSString *recipient) {
     NSDistributedNotificationCenter *center = NSDistributedNotificationCenter.defaultCenter;
     NSString *request = NSUUID.UUID.UUIDString;
     __block BOOL ready = NO;
+    __block NSString *lastIssue = nil;
     id observer = [center addObserverForName:OwnerReady object:request queue:nil usingBlock:^(NSNotification *note) {
-        ready = [note.userInfo[@"ready"] isEqual:@YES];
+        if ([note.userInfo[@"ready"] isEqual:@YES]) ready = YES;
+        else if ([note.userInfo[@"issue"] isKindOfClass:NSString.class]) lastIssue = note.userInfo[@"issue"];
     }];
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 5.0;
     do {
@@ -76,6 +86,7 @@ static BOOL confirmIntelAgent(NSString *recipient) {
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
     } while (!ready && NSProcessInfo.processInfo.systemUptime < deadline);
     [center removeObserver:observer];
+    if (!ready && lastIssue.length) fprintf(stderr, "%s\n", lastIssue.UTF8String);
     return ready;
 }
 
@@ -204,6 +215,7 @@ static int stopOwner(void) {
     if (self.displaySleeping) return;
     NSError *error = nil;
     BOOL ok = [self.engine tick:&error];
+    if (!self.engine.previewing) [self.panel endPreview];
     [self updateTimerForTransition:ok && self.engine.watchingIdleTransition];
     if (self.panel.visible) [self.panel updateCurrent:(ok || self.engine.usesNativeIdle) ? [self currentReading] : nil];
     if (!ok) [self report:error];
@@ -213,23 +225,27 @@ static int stopOwner(void) {
     }
     // A successful poll or a change to a non-transient error warrants a
     // fresh read. Never steal focus from another app or reopen a closed window.
-    if (self.waitingForIntel && !intelRetryable(error) && NSApp.isActive && self.intelNotice.isKeyWindow)
-        [self openPanel:nil];
+    if (self.waitingForIntel && !intelRetryable(error) && self.intelNotice.isVisible)
+        [self openPanel:self.intelNotice];
 }
 - (void)sleep:(NSNotification *)note {
     self.displaySleeping = YES;
     [self.timer invalidate];
     self.timer = nil;
-    [self.engine clearBlackHold];
+    [self.engine suspendForSleep];
 }
 - (void)wake:(NSNotification *)note { self.displaySleeping = NO; [self tick]; }
 - (void)stop:(NSNotification *)note { [NSApp terminate:nil]; }
 - (void)confirmDevice:(NSNotification *)note {
     NSString *request = note.userInfo[@"request"];
     if (![request isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:request]) return;
-    if (![self.engine checkCompatibility:nil]) return;
+    NSError *error = nil;
+    BOOL ready=[self.engine checkCompatibility:&error];
+    // Send only a device diagnostic, never a plist error with a file path.
+    NSDictionary *reply=ready ? @{@"ready":@YES} : @{@"ready":@NO,
+        @"issue":[error.domain isEqual:@"TouchBarIntelHID"] ? error.localizedDescription : @"后台助手暂时无法确认设备状态。"};
     [NSDistributedNotificationCenter.defaultCenter postNotificationName:OwnerReady object:request
-                                                               userInfo:@{@"ready":@YES} deliverImmediately:YES];
+                                                               userInfo:reply deliverImmediately:YES];
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item != self.blackHoldItem) return YES;
@@ -255,7 +271,9 @@ static int stopOwner(void) {
     else if (!self.engine.savedFloor) self.blackHoldNote.title = @"请先在“校准亮度”中保存下限";
     else self.blackHoldNote.title = self.engine.blackHoldEnabled
         ? @"关闭可省电，恢复直接息屏" : @"息屏后仍闪白时可开启，可能增加耗电";
-    if (self.lastError) self.status.title = self.engine.savedFloor ?
+    if (self.engine.blackHoldEnabled && self.engine.rendererIdle && self.engine.panelPowerState==0)
+        self.status.title = @"面板已断电 · 息屏防闪未确认";
+    else if (self.lastError) self.status.title = self.engine.savedFloor ?
         [NSString stringWithFormat:@"下限 %ld 尼特 · 尚未确认生效", (long)self.engine.savedFloor] : @"Touch Bar 暂时不可用";
     else if (self.engine.usesNativeIdle) {
         NSString *condition = [self.engine intelDiagnostics][@"floorStatus"];
@@ -272,7 +290,9 @@ static int stopOwner(void) {
         NSString *condition = @"等待读数";
         if (self.engine.previewing) condition = @"正在预览";
         else if (self.engine.panelPowerState == 0) condition = @"已息屏";
-        else if (self.engine.blackHoldEnabled && self.engine.rendererIdle) condition = @"图标已隐藏";
+        else if (self.engine.blackHoldEnabled && self.engine.rendererIdle)
+            condition = self.engine.panelPowerState>0 && self.engine.currentNits>=self.engine.savedFloor
+                ? @"图标隐藏 · 驱动亮度达标" : @"图标隐藏 · 等待确认";
         else if (self.engine.panelPowerState > 0) condition = self.engine.currentNits < self.engine.savedFloor
             ? @"面板低于下限" : @"亮度已达标";
         self.status.title = [NSString stringWithFormat:@"下限 %ld 尼特 · %@%@", (long)self.engine.savedFloor, condition,
@@ -343,6 +363,7 @@ static int stopOwner(void) {
         [alert runModal];
         return;
     }
+    BOOL background = sender && sender==self.intelNotice && !(NSApp.isActive && self.intelNotice.isKeyWindow);
     [self.intelNotice close];
     NSInteger saved = self.engine.savedFloor;
     NSNumber *reading = [self currentReading];
@@ -351,7 +372,8 @@ static int stopOwner(void) {
     if (!self.engine.usesNativeIdle)
         [self.panel updateBlackHoldEnabled:self.engine.blackHoldEnabled supported:self.engine.blackHoldSupported];
     [self.panel showWithMinimum:self.engine.minimumNits maximum:self.engine.maximumNits candidate:proposed
-                     savedFloor:saved ? @(saved) : nil current:reading nativeIdle:self.engine.usesNativeIdle];
+                     savedFloor:saved ? @(saved) : nil current:reading nativeIdle:self.engine.usesNativeIdle
+                       activate:!background];
     if (self.lastError) [self.panel showError:self.lastError];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
@@ -370,13 +392,15 @@ int main(int argc, char **argv) {
         NSError *error = nil;
         if ([mode isEqualToString:@"--delayed-display-wake"]) return [TBDisplayRecovery performDelayedWake];
         BOOL trace=[mode isEqualToString:@"--diagnose"];
-        if (trace || [mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
+        BOOL probe=[mode isEqualToString:@"--install-probe"];
+        if (trace || probe || [mode isEqualToString:@"--check"] || [mode isEqualToString:@"--status"]) {
             TBEngine *engine = [[TBEngine alloc] initWithStateDirectory:stateDirectory()];
             NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
             do { @autoreleasepool {
                 NSError *readError=nil;
                 NSMutableDictionary *values=[NSMutableDictionary dictionary];
-                BOOL ready=[mode isEqual:@"--check"] ? checkForInstaller(engine, &readError) : [engine refresh:&readError];
+                BOOL ready=(probe || [mode isEqual:@"--check"]) ? checkForInstaller(engine, &readError) : [engine refresh:&readError];
+                if (!ready && probe && engine.usesNativeIdle && canDeferToIntelAgent(readError)) return 75;
                 if (ready) {
                     [values addEntriesFromDictionary:@{
                         @"backend":engine.usesNativeIdle ? @"intel-hid" : @"corebrightness",
@@ -386,7 +410,13 @@ int main(int argc, char **argv) {
                         @"current":@(engine.currentNits), @"panelPower":@(engine.panelPowerState),
                         @"minimum":@(engine.minimumNits), @"maximum":@(engine.maximumNits)}];
                     [values addEntriesFromDictionary:[engine intelDiagnostics]];
+                    NSNumber *configured=[engine configuredMinimumNits];
+                    if (configured) values[@"configuredMinimumNits"]=configured;
                     if (engine.blackHoldSupported) values[@"rendererIdle"]=@(engine.rendererIdle);
+                    if (engine.blackHoldEnabled && engine.rendererIdle)
+                        values[@"blackHoldStatus"]=engine.panelPowerState==0 ? @"unpowered" :
+                            (engine.panelPowerState>0 && engine.dimmingStep!=4 && engine.currentNits>=engine.savedFloor
+                                ? @"driverVerified" : @"unconfirmed");
                 } else if (!trace) { printError(readError); return 1; }
                 else values[@"error"]=readError.localizedDescription ?: @"设备读数暂不可用";
                 if (trace) values[@"elapsedSeconds"]=@(NSProcessInfo.processInfo.systemUptime-start);

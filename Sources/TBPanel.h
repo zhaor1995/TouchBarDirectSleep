@@ -11,7 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
               candidate:(NSInteger)candidate
              savedFloor:(nullable NSNumber *)savedFloor
                 current:(nullable NSNumber *)current
-             nativeIdle:(BOOL)nativeIdle;
+             nativeIdle:(BOOL)nativeIdle
+               activate:(BOOL)activate;
+- (void)endPreview;
 - (void)updateCurrent:(nullable NSNumber *)current;
 - (void)updateBlackHoldEnabled:(BOOL)enabled supported:(BOOL)supported;
 - (void)showError:(NSString *)message;
